@@ -158,3 +158,31 @@ def test_host_drift_history_is_scoped(get, admin, reader, org_member, host, dete
     assert _ids(get(url, user=admin, expect=200)) == [detection.pk]
     assert _ids(get(url, user=reader, expect=200)) == [detection.pk]
     assert _ids(get(url, user=org_member, expect=200)) == []
+
+
+# -------------------------------------------------------------- acknowledge
+
+
+def test_acknowledge_needs_update_on_the_inventory(post, reader, updater, outsider, detection):
+    url = '/api/v2/drift_detections/%s/acknowledge/' % detection.pk
+    post(url, {}, outsider, expect=404)
+    # Reading the inventory is not enough to clear a drift someone else must look at.
+    post(url, {}, reader, expect=403)
+    detection.refresh_from_db()
+    assert detection.acknowledged is False
+
+    r = post(url, {}, updater, expect=200)
+    assert r.data == {'acknowledged': True}
+    detection.refresh_from_db()
+    assert detection.acknowledged is True
+    assert detection.acknowledged_by == updater
+    assert detection.acknowledged_at is not None
+
+
+def test_org_admin_and_superuser_acknowledge(post, admin, org_admin, detection):
+    post('/api/v2/drift_detections/%s/acknowledge/' % detection.pk, {}, org_admin, expect=200)
+    post('/api/v2/drift_detections/%s/acknowledge/' % detection.pk, {}, admin, expect=200)
+
+
+def test_system_auditor_cannot_acknowledge(post, system_auditor, detection):
+    post('/api/v2/drift_detections/%s/acknowledge/' % detection.pk, {}, system_auditor, expect=403)

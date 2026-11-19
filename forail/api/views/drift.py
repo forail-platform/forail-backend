@@ -159,6 +159,11 @@ class DriftDetectionAcknowledge(APIView):
             drift = qs.get(pk=pk)
         except DriftDetection.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
+        # Acknowledging hides the drift from everyone else's "unacknowledged"
+        # view, so it takes the role that may act on the inventory -- the
+        # same one that runs its updates -- not just the one that reads it.
+        if not (request.user.is_superuser or request.user in drift.host.inventory.update_role):
+            raise PermissionDenied
 
         drift.acknowledged = True
         drift.acknowledged_by = request.user
