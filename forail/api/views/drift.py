@@ -5,7 +5,7 @@ import io
 import logging
 from datetime import timedelta
 
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.utils.timezone import now
 
@@ -25,17 +25,40 @@ from forail.api.serializers.drift import (
     DriftAlertSerializer,
     DriftAlertListSerializer,
 )
+from forail.main.models import Inventory
 from forail.main.models.drift import HostFactSnapshot, DriftDetection, DriftAlertRule, DriftAlert
 
 logger = logging.getLogger('forail.api.views.drift')
 
 
-def _org_filtered_qs(qs, user, org_field='organization_id'):
-    """Apply organization-based access control."""
+def _inventory_filtered_qs(qs, user, host_field='host'):
+    """Limit host data to hosts whose inventory the user can read.
+
+    Snapshots and detections are Ansible facts about a host, and AWX shows
+    those to whoever can read the host's inventory -- not to everyone in the
+    organization. Until 2026-11 these views filtered by organization
+    membership, so a member with no role on an inventory read every fact
+    gathered from its hosts.
+    """
     if user.is_superuser or getattr(user, 'is_system_auditor', False):
         return qs
-    user_org_ids = user.organizations.values_list('id', flat=True)
-    return qs.filter(**{f'{org_field}__in': user_org_ids})
+    readable = Inventory.accessible_pk_qs(user, 'read_role')
+    return qs.filter(**{f'{host_field}__inventory__in': readable})
+
+
+def _alert_filtered_qs(qs, user):
+    """An alert about a host follows that host; a rule-level one, its organization."""
+    if user.is_superuser or getattr(user, 'is_system_auditor', False):
+        return qs
+    readable = Inventory.accessible_pk_qs(user, 'read_role')
+    orgs = user.organizations.values_list('id', flat=True)
+    return qs.filter(Q(host__inventory__in=readable) | Q(host__isnull=True, organization_id__in=orgs))
+
+
+def _rule_filtered_qs(qs, user):
+    if user.is_superuser or getattr(user, 'is_system_auditor', False):
+        return qs
+    return qs.filter(organization_id__in=user.organizations.values_list('id', flat=True))
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +75,7 @@ class HostFactSnapshotList(ListAPIView):
 
     def get_queryset(self):
         qs = HostFactSnapshot.objects.all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _inventory_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('host'):
@@ -70,7 +93,7 @@ class HostFactSnapshotDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(HostFactSnapshot.objects.all(), self.request.user)
+        return _inventory_filtered_qs(HostFactSnapshot.objects.all(), self.request.user)
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +110,7 @@ class DriftDetectionList(ListAPIView):
 
     def get_queryset(self):
         qs = DriftDetection.objects.select_related('host').all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _inventory_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('host'):
@@ -119,7 +142,7 @@ class DriftDetectionDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(
+        return _inventory_filtered_qs(
             DriftDetection.objects.select_related('host').all(),
             self.request.user,
         )
@@ -131,7 +154,7 @@ class DriftDetectionAcknowledge(APIView):
 
     def post(self, request, *args, **kwargs):
         pk = self.kwargs['pk']
-        qs = _org_filtered_qs(DriftDetection.objects.all(), request.user)
+        qs = _inventory_filtered_qs(DriftDetection.objects.all(), request.user)
         try:
             drift = qs.get(pk=pk)
         except DriftDetection.DoesNotExist:
@@ -189,7 +212,7 @@ class DriftAlertRuleToggle(APIView):
         pk = self.kwargs['pk']
         action = self.kwargs.get('action')
 
-        qs = _org_filtered_qs(DriftAlertRule.objects.all(), request.user)
+        qs = _rule_filtered_qs(DriftAlertRule.objects.all(), request.user)
         try:
             rule = qs.get(pk=pk)
         except DriftAlertRule.DoesNotExist:
@@ -217,7 +240,7 @@ class DriftAlertList(ListAPIView):
 
     def get_queryset(self):
         qs = DriftAlert.objects.all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _alert_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('alert_rule'):
@@ -235,7 +258,7 @@ class DriftAlertDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(DriftAlert.objects.all(), self.request.user)
+        return _alert_filtered_qs(DriftAlert.objects.all(), self.request.user)
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +270,7 @@ class DriftSummaryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        qs = _org_filtered_qs(DriftDetection.objects.all(), request.user)
+        qs = _inventory_filtered_qs(DriftDetection.objects.all(), request.user)
 
         # Default: last 7 days
         days = int(request.query_params.get('days', 7))
@@ -293,7 +316,7 @@ class DriftCompareView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        qs = _org_filtered_qs(HostFactSnapshot.objects.all(), request.user)
+        qs = _inventory_filtered_qs(HostFactSnapshot.objects.all(), request.user)
 
         try:
             snap_a = qs.get(pk=snapshot_a_id)
@@ -321,7 +344,7 @@ class DriftExportView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        qs = _org_filtered_qs(
+        qs = _inventory_filtered_qs(
             DriftDetection.objects.select_related('host').all(),
             request.user,
         )
@@ -381,4 +404,4 @@ class HostDriftHistory(ListAPIView):
     def get_queryset(self):
         host_pk = self.kwargs['pk']
         qs = DriftDetection.objects.filter(host_id=host_pk).select_related('host')
-        return _org_filtered_qs(qs, self.request.user)
+        return _inventory_filtered_qs(qs, self.request.user)

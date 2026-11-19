@@ -1,0 +1,160 @@
+"""Drift detection API: who sees fact snapshots and detections, and who acts on them.
+
+A fact snapshot is a copy of everything Ansible gathered about a host --
+packages, users, mounts, environment variables. In AWX those facts are
+visible to whoever can read the host's inventory, and nobody else. The drift
+views used to filter by organization membership instead, so any member of
+the organization read the facts of every host in it, including inventories
+they had no role on.
+
+The cast: ``org_member`` belongs to the organization but has no role on the
+inventory; ``reader`` can read the inventory; ``updater`` can update it;
+``outsider`` is in another organization.
+"""
+
+import csv
+import io
+from datetime import timedelta
+
+import pytest
+from django.contrib.auth.models import User
+from django.utils.timezone import now
+
+from forail.main.models import Organization
+from forail.main.models.drift import DriftAlert, DriftAlertRule, DriftDetection, HostFactSnapshot
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def reader(user, organization, inventory):
+    u = user('inventory-reader')
+    organization.member_role.members.add(u)
+    inventory.read_role.members.add(u)
+    return u
+
+
+@pytest.fixture
+def updater(user, organization, inventory):
+    u = user('inventory-updater')
+    organization.member_role.members.add(u)
+    inventory.update_role.members.add(u)
+    return u
+
+
+@pytest.fixture
+def outsider(user):
+    org = Organization.objects.create(name='other-org')
+    u = user('outsider')
+    org.member_role.members.add(u)
+    return u
+
+
+def _snapshot(host, facts):
+    return HostFactSnapshot.objects.create(
+        host=host, inventory=host.inventory, organization=host.inventory.organization, facts=facts
+    )
+
+
+@pytest.fixture
+def snapshots(host):
+    before = _snapshot(host, {'ansible_distribution': 'Ubuntu', 'packages': {'openssl': '3.0.2'}})
+    after = _snapshot(host, {'ansible_distribution': 'Ubuntu', 'packages': {'openssl': '3.0.13'}, 'secret_env': 'x'})
+    return before, after
+
+
+@pytest.fixture
+def detection(host, snapshots):
+    before, after = snapshots
+    return DriftDetection.objects.create(
+        host=host,
+        inventory=host.inventory,
+        organization=host.inventory.organization,
+        snapshot_before=before,
+        snapshot_after=after,
+        category='packages',
+        severity='high',
+        fact_path='packages.openssl',
+        summary='openssl 3.0.2 -> 3.0.13',
+        detail={'diff_type': 'changed'},
+    )
+
+
+def _ids(response):
+    return [o['id'] for o in response.data['results']]
+
+
+# ---------------------------------------------------------------- snapshots
+
+
+def test_snapshots_follow_inventory_read_access(get, admin, system_auditor, reader, org_member, outsider, snapshots):
+    pks = sorted(s.pk for s in snapshots)
+    for u in (admin, system_auditor, reader):
+        assert sorted(_ids(get('/api/v2/fact_snapshots/', user=u, expect=200))) == pks
+        get('/api/v2/fact_snapshots/%s/' % pks[0], user=u, expect=200)
+    for u in (org_member, outsider):
+        assert _ids(get('/api/v2/fact_snapshots/', user=u, expect=200)) == []
+        get('/api/v2/fact_snapshots/%s/' % pks[0], user=u, expect=404)
+
+
+def test_org_admin_sees_snapshots_through_the_inventory(get, org_admin, snapshots):
+    assert len(_ids(get('/api/v2/fact_snapshots/', user=org_admin, expect=200))) == 2
+
+
+def test_snapshot_detail_carries_the_facts(get, reader, snapshots):
+    data = get('/api/v2/fact_snapshots/%s/' % snapshots[1].pk, user=reader, expect=200).data
+    assert data['facts']['packages']['openssl'] == '3.0.13'
+
+
+def test_snapshot_filters(get, admin, host, inventory, snapshots):
+    other_host = inventory.hosts.create(name='other-host')
+    _snapshot(other_host, {})
+    assert len(_ids(get('/api/v2/fact_snapshots/', user=admin, expect=200))) == 3
+    assert len(_ids(get('/api/v2/fact_snapshots/?host=%s' % host.pk, user=admin, expect=200))) == 2
+    assert len(_ids(get('/api/v2/fact_snapshots/?inventory=%s' % inventory.pk, user=admin, expect=200))) == 3
+
+
+def test_snapshots_are_read_only(post, patch, delete, admin, snapshots):
+    post('/api/v2/fact_snapshots/', {'facts': {}}, admin, expect=405)
+    patch('/api/v2/fact_snapshots/%s/' % snapshots[0].pk, {'facts': {}}, admin, expect=405)
+    delete('/api/v2/fact_snapshots/%s/' % snapshots[0].pk, user=admin, expect=405)
+
+
+def test_anonymous_gets_nothing(get, snapshots):
+    get('/api/v2/fact_snapshots/', user=None, expect=401)
+    get('/api/v2/drift_detections/', user=None, expect=401)
+
+
+# --------------------------------------------------------------- detections
+
+
+def test_detections_follow_inventory_read_access(get, admin, reader, org_member, outsider, detection):
+    for u in (admin, reader):
+        assert _ids(get('/api/v2/drift_detections/', user=u, expect=200)) == [detection.pk]
+        get('/api/v2/drift_detections/%s/' % detection.pk, user=u, expect=200)
+    for u in (org_member, outsider):
+        assert _ids(get('/api/v2/drift_detections/', user=u, expect=200)) == []
+        get('/api/v2/drift_detections/%s/' % detection.pk, user=u, expect=404)
+
+
+def test_detection_filters(get, admin, host, detection):
+    DriftDetection.objects.create(host=host, inventory=host.inventory, organization=host.inventory.organization,
+                                  snapshot_after=detection.snapshot_after, category='users', severity='low', fact_path='users.bob')
+
+    def count(query):
+        return len(_ids(get('/api/v2/drift_detections/?%s' % query, user=admin, expect=200)))
+
+    assert count('') == 2
+    assert count('category=packages') == 1
+    assert count('severity=low') == 1
+    assert count('search=openssl') == 1
+    assert count('acknowledged=false') == 2
+    assert count('acknowledged=true') == 0
+    assert count('host=%s' % host.pk) == 2
+
+
+def test_host_drift_history_is_scoped(get, admin, reader, org_member, host, detection):
+    url = '/api/v2/hosts/%s/drift/' % host.pk
+    assert _ids(get(url, user=admin, expect=200)) == [detection.pk]
+    assert _ids(get(url, user=reader, expect=200)) == [detection.pk]
+    assert _ids(get(url, user=org_member, expect=200)) == []
