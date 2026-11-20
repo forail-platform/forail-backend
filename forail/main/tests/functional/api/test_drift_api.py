@@ -186,3 +186,31 @@ def test_org_admin_and_superuser_acknowledge(post, admin, org_admin, detection):
 
 def test_system_auditor_cannot_acknowledge(post, system_auditor, detection):
     post('/api/v2/drift_detections/%s/acknowledge/' % detection.pk, {}, system_auditor, expect=403)
+
+
+# ------------------------------------------------------------------ summary
+
+
+def test_summary_counts_what_the_user_can_see(get, admin, reader, org_member, host, detection):
+    DriftDetection.objects.create(host=host, inventory=host.inventory, organization=host.inventory.organization,
+                                  snapshot_after=detection.snapshot_after, category='users', severity='low',
+                                  fact_path='users.bob', acknowledged=True)
+    data = get('/api/v2/drift_detections/summary/', user=reader, expect=200).data
+    assert data['total_drift_items'] == 2
+    assert data['unacknowledged_count'] == 1
+    assert data['total_hosts_with_drift'] == 1
+    assert data['by_category'] == {'packages': 1, 'users': 1}
+    assert data['by_severity'] == {'high': 1, 'low': 1}
+    assert get('/api/v2/drift_detections/summary/', user=org_member, expect=200).data['total_drift_items'] == 0
+
+
+def test_summary_window(get, admin, detection):
+    DriftDetection.objects.filter(pk=detection.pk).update(detected_at=now() - timedelta(days=10))
+    assert get('/api/v2/drift_detections/summary/', user=admin, expect=200).data['total_drift_items'] == 0
+    assert get('/api/v2/drift_detections/summary/?days=30', user=admin, expect=200).data['total_drift_items'] == 1
+
+
+@pytest.mark.parametrize('days', ['abc', '-1', '0', '100000'])
+def test_summary_rejects_a_bad_window(get, admin, detection, days):
+    # Used to be int() on the raw parameter: a 500 for anything but a number.
+    get('/api/v2/drift_detections/summary/?days=%s' % days, user=admin, expect=400)

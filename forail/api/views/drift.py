@@ -30,6 +30,9 @@ from forail.main.models.drift import HostFactSnapshot, DriftDetection, DriftAler
 
 logger = logging.getLogger('forail.api.views.drift')
 
+# Ten years: a window the dashboard can ask for, and a bound on the query.
+MAX_SUMMARY_DAYS = 3650
+
 
 def _inventory_filtered_qs(qs, user, host_field='host'):
     """Limit host data to hosts whose inventory the user can read.
@@ -277,8 +280,17 @@ class DriftSummaryView(APIView):
     def get(self, request, *args, **kwargs):
         qs = _inventory_filtered_qs(DriftDetection.objects.all(), request.user)
 
-        # Default: last 7 days
-        days = int(request.query_params.get('days', 7))
+        # Default: last 7 days. int() on the raw parameter was a 500 for
+        # anything that was not a number.
+        try:
+            days = int(request.query_params.get('days', 7))
+        except (TypeError, ValueError):
+            days = None
+        if days is None or not 1 <= days <= MAX_SUMMARY_DAYS:
+            return Response(
+                {'days': 'Must be a whole number of days between 1 and %d.' % MAX_SUMMARY_DAYS},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         since = now() - timedelta(days=days)
         qs = qs.filter(detected_at__gte=since)
 
