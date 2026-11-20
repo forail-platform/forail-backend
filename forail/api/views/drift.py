@@ -7,11 +7,12 @@ from datetime import timedelta
 
 from django.db.models import Count, Q
 from django.http import HttpResponse
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.timezone import now
 
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
@@ -62,6 +63,38 @@ def _rule_filtered_qs(qs, user):
     if user.is_superuser or getattr(user, 'is_system_auditor', False):
         return qs
     return qs.filter(organization_id__in=user.organizations.values_list('id', flat=True))
+
+
+def _when(params, name):
+    """A date or datetime query parameter, or None. Anything else is a 400.
+
+    Handing the raw string to the ORM raised Django's ValidationError,
+    which DRF does not translate -- a 500 for ?date_from=yesterday.
+    """
+    raw = params.get(name)
+    if not raw:
+        return None
+    value = parse_datetime(raw) or parse_date(raw)
+    if value is None:
+        raise ValidationError({name: 'Expected an ISO 8601 date or date-time.'})
+    return value
+
+
+def _pk(data, name):
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdigit():
+        raise ValidationError({name: 'Expected a snapshot id.'})
+    return int(value)
+
+
+_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _csv_cell(value):
+    """Neutralise spreadsheet formulas in text that came from a managed host."""
+    text = str(value)
+    return "'" + text if text.startswith(_FORMULA_PREFIXES) else text
+
 
 
 # ---------------------------------------------------------------------------
@@ -130,10 +163,12 @@ class DriftDetectionList(ListAPIView):
                 qs = qs.filter(acknowledged=True)
             elif ack in ('false', '0'):
                 qs = qs.filter(acknowledged=False)
-        if params.get('detected_at__gte'):
-            qs = qs.filter(detected_at__gte=params['detected_at__gte'])
-        if params.get('detected_at__lte'):
-            qs = qs.filter(detected_at__lte=params['detected_at__lte'])
+        detected_from = _when(params, 'detected_at__gte')
+        if detected_from:
+            qs = qs.filter(detected_at__gte=detected_from)
+        detected_to = _when(params, 'detected_at__lte')
+        if detected_to:
+            qs = qs.filter(detected_at__lte=detected_to)
         if params.get('search'):
             qs = qs.filter(fact_path__icontains=params['search'])
         return qs
@@ -324,14 +359,13 @@ class DriftCompareView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
-        snapshot_a_id = request.data.get('snapshot_a')
-        snapshot_b_id = request.data.get('snapshot_b')
-
-        if not snapshot_a_id or not snapshot_b_id:
+        if not request.data.get('snapshot_a') or not request.data.get('snapshot_b'):
             return Response(
                 {'error': 'Both snapshot_a and snapshot_b are required.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        snapshot_a_id = _pk(request.data, 'snapshot_a')
+        snapshot_b_id = _pk(request.data, 'snapshot_b')
 
         qs = _inventory_filtered_qs(HostFactSnapshot.objects.all(), request.user)
 
@@ -375,10 +409,12 @@ class DriftExportView(APIView):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):
             qs = qs.filter(severity=params['severity'])
-        if params.get('date_from'):
-            qs = qs.filter(detected_at__gte=params['date_from'])
-        if params.get('date_to'):
-            qs = qs.filter(detected_at__lte=params['date_to'])
+        date_from = _when(params, 'date_from')
+        if date_from:
+            qs = qs.filter(detected_at__gte=date_from)
+        date_to = _when(params, 'date_to')
+        if date_to:
+            qs = qs.filter(detected_at__lte=date_to)
 
         qs = qs.order_by('-detected_at')[:5000]
 
@@ -392,15 +428,17 @@ class DriftExportView(APIView):
         for d in qs:
             host_name = d.host.name if d.host else ''
             diff_type = d.detail.get('diff_type', '') if isinstance(d.detail, dict) else ''
+            # Host name, fact path, summary and diff type all come from the
+            # managed host; a compliance report is opened in a spreadsheet.
             writer.writerow([
                 d.pk,
-                host_name,
+                _csv_cell(host_name),
                 d.detected_at.isoformat(),
                 d.category,
                 d.severity,
-                d.fact_path,
-                d.summary,
-                diff_type,
+                _csv_cell(d.fact_path),
+                _csv_cell(d.summary),
+                _csv_cell(diff_type),
                 'Yes' if d.acknowledged else 'No',
             ])
 

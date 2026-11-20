@@ -214,3 +214,69 @@ def test_summary_window(get, admin, detection):
 def test_summary_rejects_a_bad_window(get, admin, detection, days):
     # Used to be int() on the raw parameter: a 500 for anything but a number.
     get('/api/v2/drift_detections/summary/?days=%s' % days, user=admin, expect=400)
+
+
+# ------------------------------------------------------------------ compare
+
+
+def test_compare_two_snapshots(post, reader, snapshots):
+    before, after = snapshots
+    data = post('/api/v2/drift_detections/compare/', {'snapshot_a': before.pk, 'snapshot_b': after.pk}, reader, expect=200).data
+    assert data['diff_count'] == len(data['diffs']) >= 1
+    # Top-level keys only: nested volatile data would be noise.
+    assert {d['fact_path'] for d in data['diffs']} == {'packages', 'secret_env'}
+
+
+def test_compare_needs_both(post, reader, snapshots):
+    post('/api/v2/drift_detections/compare/', {'snapshot_a': snapshots[0].pk}, reader, expect=400)
+
+
+@pytest.mark.parametrize('bad', ['abc', '1.5', [1]])
+def test_compare_rejects_a_bad_id(post, reader, snapshots, bad):
+    post('/api/v2/drift_detections/compare/', {'snapshot_a': snapshots[0].pk, 'snapshot_b': bad}, reader, expect=400)
+
+
+def test_compare_cannot_reach_another_inventory(post, org_member, outsider, snapshots):
+    payload = {'snapshot_a': snapshots[0].pk, 'snapshot_b': snapshots[1].pk}
+    post('/api/v2/drift_detections/compare/', payload, org_member, expect=404)
+    post('/api/v2/drift_detections/compare/', payload, outsider, expect=404)
+
+
+# ------------------------------------------------------------------- export
+
+
+def _rows(response):
+    return list(csv.reader(io.StringIO(response.content.decode())))
+
+
+def test_export_csv(get, reader, detection):
+    r = get('/api/v2/drift_detections/export/', user=reader, expect=200)
+    assert r['Content-Type'].startswith('text/csv')
+    rows = _rows(r)
+    assert rows[0][:3] == ['ID', 'Host', 'Detected At']
+    assert rows[1][0] == str(detection.pk)
+    assert rows[1][1] == 'single-host'
+    assert rows[1][7] == 'changed'
+    assert rows[1][8] == 'No'
+
+
+def test_export_is_scoped(get, org_member, detection):
+    assert len(_rows(get('/api/v2/drift_detections/export/', user=org_member, expect=200))) == 1  # header only
+
+
+def test_export_neutralises_spreadsheet_formulas(get, admin, host, detection):
+    # A fact path or summary comes from the managed host. Opened in a
+    # spreadsheet, a cell starting with = + - @ is a formula.
+    DriftDetection.objects.filter(pk=detection.pk).update(summary='=HYPERLINK("http://evil/","x")', fact_path='+cmd')
+    row = _rows(get('/api/v2/drift_detections/export/', user=admin, expect=200))[1]
+    assert row[5] == "'+cmd"
+    assert row[6].startswith("'=")
+
+
+@pytest.mark.parametrize('param', ['date_from', 'date_to'])
+def test_export_rejects_a_bad_date(get, admin, detection, param):
+    get('/api/v2/drift_detections/export/?%s=yesterday' % param, user=admin, expect=400)
+
+
+def test_list_rejects_a_bad_date(get, admin, detection):
+    get('/api/v2/drift_detections/?detected_at__gte=yesterday', user=admin, expect=400)
