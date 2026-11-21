@@ -280,3 +280,49 @@ def test_export_rejects_a_bad_date(get, admin, detection, param):
 
 def test_list_rejects_a_bad_date(get, admin, detection):
     get('/api/v2/drift_detections/?detected_at__gte=yesterday', user=admin, expect=400)
+
+
+# ------------------------------------------------------------------- alerts
+
+
+@pytest.fixture
+def rule(organization):
+    return DriftAlertRule.objects.create(name='openssl-watch', organization=organization)
+
+
+def test_alerts_about_a_host_follow_the_host(get, admin, reader, org_member, outsider, host, rule):
+    alert = DriftAlert.objects.create(alert_rule=rule, alert_rule_name=rule.name, host=host,
+                                      organization=host.inventory.organization, drift_count=3)
+    for u in (admin, reader):
+        assert _ids(get('/api/v2/drift_alerts/', user=u, expect=200)) == [alert.pk]
+        get('/api/v2/drift_alerts/%s/' % alert.pk, user=u, expect=200)
+    for u in (org_member, outsider):
+        assert _ids(get('/api/v2/drift_alerts/', user=u, expect=200)) == []
+        get('/api/v2/drift_alerts/%s/' % alert.pk, user=u, expect=404)
+
+
+def test_rule_level_alerts_follow_the_organization(get, org_member, outsider, organization, rule):
+    alert = DriftAlert.objects.create(alert_rule=rule, alert_rule_name=rule.name, organization=organization)
+    assert _ids(get('/api/v2/drift_alerts/', user=org_member, expect=200)) == [alert.pk]
+    assert _ids(get('/api/v2/drift_alerts/', user=outsider, expect=200)) == []
+
+
+def test_alert_filters(get, admin, host, rule):
+    a = DriftAlert.objects.create(alert_rule=rule, host=host, organization=host.inventory.organization, notification_status='sent')
+    DriftAlert.objects.create(alert_rule=rule, host=host, organization=host.inventory.organization, notification_status='failed')
+    assert len(_ids(get('/api/v2/drift_alerts/?alert_rule=%s' % rule.pk, user=admin, expect=200))) == 2
+    assert _ids(get('/api/v2/drift_alerts/?notification_status=sent', user=admin, expect=200)) == [a.pk]
+
+
+def test_toggle_unknown_rule_is_404(post, org_admin):
+    post('/api/v2/drift_alert_rules/9999/disable/', {}, org_admin, expect=404)
+
+
+def test_toggle_flips_enabled(post, get, org_admin, rule):
+    assert post('/api/v2/drift_alert_rules/%s/disable/' % rule.pk, {}, org_admin, expect=200).data == {'enabled': False}
+    rule.refresh_from_db()
+    assert rule.enabled is False
+    post('/api/v2/drift_alert_rules/%s/enable/' % rule.pk, {}, org_admin, expect=200)
+    rule.refresh_from_db()
+    assert rule.enabled is True
+
