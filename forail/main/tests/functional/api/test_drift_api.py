@@ -326,3 +326,49 @@ def test_toggle_flips_enabled(post, get, org_admin, rule):
     rule.refresh_from_db()
     assert rule.enabled is True
 
+
+# ------------------------------------------------------------- rule targets
+
+
+@pytest.fixture
+def foreign_inventory():
+    return Organization.objects.create(name='elsewhere').inventories.create(name='foreign-inv')
+
+
+@pytest.fixture
+def foreign_notification_template():
+    from forail.main.models import NotificationTemplate
+
+    org = Organization.objects.create(name='notify-elsewhere')
+    return NotificationTemplate.objects.create(
+        name='their-slack', organization=org, notification_type='webhook',
+        notification_configuration={'url': 'https://hooks.example/them', 'username': '', 'password': '', 'headers': {}},
+    )
+
+
+def test_rule_cannot_watch_an_inventory_its_author_cannot_read(post, patch, organization, org_admin, rule, foreign_inventory):
+    payload = {'name': 'peek', 'organization': organization.pk, 'inventory': foreign_inventory.pk}
+    post('/api/v2/drift_alert_rules/', payload, org_admin, expect=403)
+    patch('/api/v2/drift_alert_rules/%s/' % rule.pk, {'inventory': foreign_inventory.pk}, org_admin, expect=403)
+
+
+def test_rule_can_watch_its_own_inventory(post, organization, org_admin, inventory):
+    post('/api/v2/drift_alert_rules/', {'name': 'mine', 'organization': organization.pk, 'inventory': inventory.pk}, org_admin, expect=201)
+
+
+def test_rule_cannot_send_through_another_organizations_notifier(post, patch, organization, org_admin, rule, foreign_notification_template):
+    # The template carries the other organization's webhook URL or SMTP
+    # credentials; attaching it would send through them.
+    payload = {'name': 'noisy', 'organization': organization.pk, 'notification_template': foreign_notification_template.pk}
+    post('/api/v2/drift_alert_rules/', payload, org_admin, expect=403)
+    patch('/api/v2/drift_alert_rules/%s/' % rule.pk, {'notification_template': foreign_notification_template.pk}, org_admin, expect=403)
+
+
+def test_rule_can_send_through_its_own_notifier(post, organization, org_admin):
+    from forail.main.models import NotificationTemplate
+
+    nt = NotificationTemplate.objects.create(
+        name='our-slack', organization=organization, notification_type='webhook',
+        notification_configuration={'url': 'https://hooks.example/us', 'username': '', 'password': '', 'headers': {}},
+    )
+    post('/api/v2/drift_alert_rules/', {'name': 'ok', 'organization': organization.pk, 'notification_template': nt.pk}, org_admin, expect=201)

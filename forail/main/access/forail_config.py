@@ -19,8 +19,8 @@ author may not.
 from django.conf import settings
 from django.db.models import Q
 
-from forail.main.access.base import BaseAccess, check_superuser
-from forail.main.models import JobTemplate, NotificationTemplate, Organization, WorkflowJobTemplate
+from forail.main.access.base import BaseAccess, check_superuser, get_object_from_data
+from forail.main.models import Inventory, JobTemplate, NotificationTemplate, Organization, WorkflowJobTemplate
 from forail.main.models.drift import DriftAlertRule
 from forail.main.models.eda import EventRule, OutboundWebhook
 from forail.main.models.policy import Policy
@@ -111,6 +111,18 @@ class OutboundWebhookAccess(OrganizationConfigAccess):
 
 class DriftAlertRuleAccess(OrganizationConfigAccess):
     model = DriftAlertRule
+
+    def can_use_targets(self, data, obj=None):
+        # The rule's inventory scopes what it watches, and its notification
+        # template is how it reports: a webhook URL or SMTP credentials that
+        # belong to whichever organization owns the template. Neither may
+        # point at something the author could not use themselves.
+        if not self.check_related('inventory', Inventory, data, obj=obj, role_field='read_role'):
+            return False
+        nt = get_object_from_data('notification_template', NotificationTemplate, data or {}, obj=obj) if data and 'notification_template' in data else None
+        if nt is not None and not (self.user.is_superuser or self.user in nt.organization.notification_admin_role):
+            return False
+        return True
 
 
 class PolicyAccess(OrganizationConfigAccess):
