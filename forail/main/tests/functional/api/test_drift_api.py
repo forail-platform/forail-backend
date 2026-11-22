@@ -17,7 +17,6 @@ import io
 from datetime import timedelta
 
 import pytest
-from django.contrib.auth.models import User
 from django.utils.timezone import now
 
 from forail.main.models import Organization

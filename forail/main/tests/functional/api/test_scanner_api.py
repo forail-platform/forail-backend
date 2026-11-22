@@ -94,3 +94,42 @@ def test_detail_carries_findings(get, template_reader, result):
     assert data['finding_count'] == 1
     assert data['highest_severity'] == 'high'
 
+
+def test_result_filters(get, admin, scanner, result, organization):
+    ScanResult.objects.create(scanner=scanner, organization=organization, status='ok')
+
+    def count(query):
+        return len(_ids(get('/api/v2/scan_results/?%s' % query, user=admin, expect=200)))
+
+    assert count('') == 2
+    assert count('status=blocked') == 1
+    assert count('scanner=%s' % scanner.pk) == 2
+    assert count('unified_job=%s' % result.unified_job_id) == 1
+
+
+def test_result_since_rejects_a_bad_date(get, admin, result):
+    get('/api/v2/scan_results/?since=yesterday', user=admin, expect=400)
+
+
+def test_results_are_read_only(post, patch, delete, admin, result):
+    post('/api/v2/scan_results/', {'status': 'ok'}, admin, expect=405)
+    patch('/api/v2/scan_results/%s/' % result.pk, {'status': 'ok'}, admin, expect=405)
+    delete('/api/v2/scan_results/%s/' % result.pk, user=admin, expect=405)
+
+
+def test_scanner_filters(get, admin, organization, scanner):
+    Scanner.objects.create(name='checkov', organization=organization, tool='checkov', enabled=False, applies_to=['job_template'])
+
+    def names(query):
+        return sorted(o['name'] for o in get('/api/v2/scanners/?%s' % query, user=admin, expect=200).data['results'])
+
+    assert names('') == ['checkov', 'lint']
+    assert names('enabled=false') == ['checkov']
+    assert names('tool=ansible-lint') == ['lint']
+    assert names('search=chec') == ['checkov']
+    # applies_to uses a JSON contains lookup, which the SQLite test database
+    # does not support; it runs on PostgreSQL only.
+
+
+def test_toggle_unknown_scanner_is_404(post, org_admin):
+    post('/api/v2/scanners/9999/enable/', {}, org_admin, expect=404)
