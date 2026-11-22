@@ -2,9 +2,12 @@
 
 import logging
 
+from django.db.models import Q
+from django.utils.dateparse import parse_date, parse_datetime
+
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from forail.api.generics import (
@@ -20,6 +23,7 @@ from forail.api.serializers.scanner import (
     ScanResultSerializer,
     ScanResultListSerializer,
 )
+from forail.main.models import UnifiedJob, UnifiedJobTemplate
 from forail.main.models.scanner import Scanner, ScanResult
 
 logger = logging.getLogger('forail.api.views.scanner')
@@ -29,8 +33,22 @@ def _org_filtered(qs, user, org_field='organization_id'):
     if user.is_superuser or getattr(user, 'is_system_auditor', False):
         return qs
     user_org_ids = user.organizations.values_list('id', flat=True)
-    from django.db.models import Q
     return qs.filter(Q(**{f'{org_field}__in': user_org_ids}) | Q(**{f'{org_field}__isnull': True}))
+
+
+def _results_filtered(qs, user):
+    """Scan results follow the job they scanned, as job output does in AWX.
+
+    Findings and raw output quote the project's files. Until 2026-11 any
+    member of the organization could read them, and a result with no
+    organization was visible to everyone. A result whose launch the scanner
+    blocked has no job; it follows the template instead.
+    """
+    if user.is_superuser or getattr(user, 'is_system_auditor', False):
+        return qs
+    jobs = user.get_queryset(UnifiedJob).values('pk')
+    templates = UnifiedJobTemplate.accessible_pk_qs(user, 'read_role')
+    return qs.filter(Q(unified_job__in=jobs) | Q(unified_job__isnull=True, unified_job_template__in=templates))
 
 
 class ScannerList(ListCreateAPIView):
@@ -94,7 +112,7 @@ class ScanResultList(ListAPIView):
 
     def get_queryset(self):
         qs = ScanResult.objects.select_related('scanner', 'unified_job', 'triggered_by').all()
-        qs = _org_filtered(qs, self.request.user)
+        qs = _results_filtered(qs, self.request.user)
         params = self.request.query_params
         if params.get('status'):
             qs = qs.filter(status=params['status'])
@@ -103,7 +121,10 @@ class ScanResultList(ListAPIView):
         if params.get('unified_job'):
             qs = qs.filter(unified_job_id=params['unified_job'])
         if params.get('since'):
-            qs = qs.filter(created__gte=params['since'])
+            since = parse_datetime(params['since']) or parse_date(params['since'])
+            if since is None:
+                raise ValidationError({'since': 'Expected an ISO 8601 date or date-time.'})
+            qs = qs.filter(created__gte=since)
         return qs
 
 
@@ -113,7 +134,7 @@ class ScanResultDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered(
+        return _results_filtered(
             ScanResult.objects.prefetch_related('findings').all(),
             self.request.user,
         )
