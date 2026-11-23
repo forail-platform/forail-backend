@@ -9,8 +9,9 @@ running -> successful/failed/canceled).
 
 import logging
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import models
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from django.utils.timezone import now
 
@@ -192,6 +193,39 @@ class ServiceRequest(CreatedModifiedModel):
             self._launch()
         return self
 
+    # ------------------------------------------------------------------
+    # Who may see and act on a request
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def visible_to(cls, user, qs=None):
+        """Requests ``user`` may read: their own, those they approve, and their organization's if they oversee it.
+
+        A request holds the requester's answers. Until 2026-11 every member
+        of the item's organization could read every request in it.
+        """
+        qs = cls.objects.all() if qs is None else qs
+        if user.is_superuser or getattr(user, 'is_system_auditor', False):
+            return qs
+        from forail.main.models import Organization, Team
+
+        # An org auditor reads everything in the organization in AWX; an
+        # org admin administers it.
+        overseen = Organization.accessible_pk_qs(user, 'auditor_role')
+        teams = Team.objects.filter(member_role__members=user).values('pk')
+        return qs.filter(
+            Q(requested_by=user)
+            | Q(catalog_item__organization__in=overseen)
+            | Q(catalog_item__approver_team__in=teams)
+        )
+
+    def can_user_manage(self, user):
+        """Withdraw or delete: the requester, an org admin, or a superuser."""
+        if user.is_superuser or self.requested_by_id == user.pk:
+            return True
+        org = self.catalog_item.organization
+        return org is not None and org.admin_role.members.filter(pk=user.pk).exists()
+
     def can_user_approve(self, user):
         if not user or not user.is_authenticated:
             return False
@@ -205,11 +239,18 @@ class ServiceRequest(CreatedModifiedModel):
             return False
         return org.admin_role.members.filter(pk=user.pk).exists()
 
+    def _check_decider(self, user, verb):
+        if not self.can_user_approve(user):
+            raise PermissionDenied(_('User is not allowed to %s this request.') % verb)
+        # Four eyes: an approver who asks for something needs someone else
+        # to sign it off. A superuser could launch the template anyway.
+        if self.requested_by_id == user.pk and not user.is_superuser:
+            raise PermissionDenied(_('A request cannot be decided by the user who made it.'))
+
     def approve(self, user):
+        self._check_decider(user, 'approve')
         if self.status != 'pending_approval':
             raise ValidationError(_('Only pending requests can be approved.'))
-        if not self.can_user_approve(user):
-            raise ValidationError(_('User is not allowed to approve this request.'))
         self.approved_by = user
         self.approved_at = now()
         self.status = 'approved'
@@ -218,10 +259,9 @@ class ServiceRequest(CreatedModifiedModel):
         return self
 
     def reject(self, user, reason=''):
+        self._check_decider(user, 'reject')
         if self.status != 'pending_approval':
             raise ValidationError(_('Only pending requests can be rejected.'))
-        if not self.can_user_approve(user):
-            raise ValidationError(_('User is not allowed to reject this request.'))
         self.approved_by = user
         self.approved_at = now()
         self.rejection_reason = reason or ''

@@ -38,7 +38,12 @@ class _ValidationError(Exception):
     pass
 
 
+class _PermissionDenied(Exception):
+    pass
+
+
 sys.modules['django.core.exceptions'].ValidationError = _ValidationError
+sys.modules['django.core.exceptions'].PermissionDenied = _PermissionDenied
 sys.modules['django.utils.timezone'].now = lambda: datetime.now(timezone.utc)
 sys.modules['django.utils.translation'].gettext_lazy = lambda s: s
 
@@ -66,6 +71,7 @@ for cls_name in [
 _models.ForeignKey = _ForeignKey
 _models.Index = _Field
 _models.F = lambda x: x
+_models.Q = lambda *a, **kw: None
 _models.CASCADE = 'CASCADE'
 _models.SET_NULL = 'SET_NULL'
 _models.PROTECT = 'PROTECT'
@@ -215,6 +221,7 @@ class FakeServiceRequest:
         self.pk = 1
         self.catalog_item = catalog_item
         self.requested_by = requested_by
+        self.requested_by_id = requested_by.pk
         self.extra_vars = extra_vars or {}
         self.node_survey_data = node_survey_data or {}
         self.status = status
@@ -232,6 +239,7 @@ class FakeServiceRequest:
     approve = ServiceRequest.approve
     reject = ServiceRequest.reject
     can_user_approve = ServiceRequest.can_user_approve
+    _check_decider = ServiceRequest._check_decider
     _launch = ServiceRequest._launch
     sync_status_from_job = ServiceRequest.sync_status_from_job
 
@@ -314,8 +322,23 @@ class TestApproveReject(unittest.TestCase):
     def test_approve_by_unauthorized_raises(self):
         item = FakeCatalogItem(requires_approval=True, organization=FakeOrg())
         sr = FakeServiceRequest(item, FakeUser(1))
-        with self.assertRaises(_ValidationError):
+        with self.assertRaises(_PermissionDenied):
             sr.approve(FakeUser(2))
+
+    def test_requester_cannot_approve_own_request(self):
+        approver = FakeUser(5)
+        item = FakeCatalogItem(requires_approval=True, organization=FakeOrg(admins=[approver]), template=FakeTemplate())
+        sr = FakeServiceRequest(item, approver)
+        with self.assertRaises(_PermissionDenied):
+            sr.approve(approver)
+        self.assertEqual(sr.status, 'pending_approval')
+
+    def test_superuser_may_approve_own_request(self):
+        root = FakeUser(9, is_superuser=True)
+        item = FakeCatalogItem(requires_approval=True, organization=FakeOrg(), template=FakeTemplate())
+        sr = FakeServiceRequest(item, root)
+        sr.approve(root)
+        self.assertEqual(sr.status, 'running')
 
     def test_approve_terminal_state_raises(self):
         item = FakeCatalogItem(requires_approval=True, organization=FakeOrg())
@@ -334,8 +357,9 @@ class TestApproveReject(unittest.TestCase):
     def test_reject_by_unauthorized_raises(self):
         item = FakeCatalogItem(requires_approval=True, organization=FakeOrg())
         sr = FakeServiceRequest(item, FakeUser(1))
-        with self.assertRaises(_ValidationError):
+        with self.assertRaises(_PermissionDenied):
             sr.reject(FakeUser(2), reason='no')
+
 
 
 class TestSyncStatus(unittest.TestCase):
