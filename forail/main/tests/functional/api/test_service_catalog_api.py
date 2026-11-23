@@ -220,6 +220,37 @@ def test_who_lists_requests(get, pending, requester, approver, org_admin, collea
         assert _ids(get('/api/v2/service_catalog_items/%s/requests/' % item.pk, user=u, expect=200)) == []
 
 
+# ---------------------------------------------------------------- passwords
+
+
+def test_survey_password_is_never_returned(get, post, item, requester, approver):
+    sr = _submit(post, item, requester).data
+    assert sr['extra_vars'] == {'db_name': 'orders', 'db_password': '$encrypted$'}
+    for u in (requester, approver):
+        assert get('/api/v2/service_requests/%s/' % sr['id'], user=u, expect=200).data['extra_vars']['db_password'] == '$encrypted$'
+
+
+def test_survey_password_is_encrypted_at_rest(post, item, requester):
+    sr = ServiceRequest.objects.get(pk=_submit(post, item, requester).data['id'])
+    assert sr.extra_vars['db_name'] == 'orders'
+    assert sr.extra_vars['db_password'].startswith('$encrypted$')
+    assert 'hunter2' not in str(sr.extra_vars)
+
+
+def test_job_still_gets_the_password(post, pending, approver):
+    post('/api/v2/service_requests/%s/approve/' % pending.pk, {}, approver, expect=200)
+    pending.refresh_from_db()
+    job = pending.unified_job.get_real_instance()
+    # The job keeps it the AWX way: encrypted in extra_vars, decrypted only
+    # when the playbook runs.
+    assert job.survey_passwords == {'db_password': '$encrypted$'}
+    from forail.main.utils.encryption import decrypt_value, get_encryption_key
+    import json
+
+    stored = json.loads(job.extra_vars)['db_password']
+    assert decrypt_value(get_encryption_key('value', pk=None), stored) == 'hunter2'
+
+
 # ----------------------------------------------------------------- deleting
 
 

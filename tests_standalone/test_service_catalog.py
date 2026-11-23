@@ -94,6 +94,14 @@ sys.modules['forail.api.versioning'].reverse = lambda *a, **kw: ''
 
 _ensure_module('forail.main')
 _ensure_module('forail.main.models')
+_ensure_module('forail.main.utils')
+_enc = _ensure_module('forail.main.utils.encryption')
+# Survey password encryption is exercised by the functional tests; here a
+# reversible marker is enough to see that launch decrypts what submit stored.
+_enc.is_encrypted = lambda v: isinstance(v, str) and v.startswith('$encrypted$')
+_enc.encrypt_value = lambda v: '$encrypted$' + v
+_enc.get_encryption_key = lambda *a, **kw: 'key'
+_enc.decrypt_value = lambda key, v: v[len('$encrypted$'):]
 _base = _ensure_module('forail.main.models.base')
 
 
@@ -209,6 +217,10 @@ class FakeCatalogItem:
         self.approver_team = approver_team
         self.underlying_template = template
         self.is_workflow = is_workflow
+        self.password_variables = []
+
+    def survey_password_variables(self):
+        return self.password_variables
 
 
 class FakeServiceRequest:
@@ -240,6 +252,8 @@ class FakeServiceRequest:
     reject = ServiceRequest.reject
     can_user_approve = ServiceRequest.can_user_approve
     _check_decider = ServiceRequest._check_decider
+    encrypt_survey_passwords = ServiceRequest.encrypt_survey_passwords
+    decrypted_extra_vars = ServiceRequest.decrypted_extra_vars
     _launch = ServiceRequest._launch
     sync_status_from_job = ServiceRequest.sync_status_from_job
 
@@ -360,6 +374,18 @@ class TestApproveReject(unittest.TestCase):
         with self.assertRaises(_PermissionDenied):
             sr.reject(FakeUser(2), reason='no')
 
+
+class TestSurveyPasswords(unittest.TestCase):
+    def test_stored_encrypted_launched_decrypted(self):
+        tpl = FakeTemplate()
+        admin = FakeUser(5)
+        item = FakeCatalogItem(requires_approval=True, organization=FakeOrg(admins=[admin]), template=tpl)
+        item.password_variables = ['db_password']
+        sr = FakeServiceRequest(item, FakeUser(1), extra_vars={'db_name': 'orders', 'db_password': 'hunter2'})
+        sr.encrypt_survey_passwords()
+        self.assertEqual(sr.extra_vars, {'db_name': 'orders', 'db_password': '$encrypted$hunter2'})
+        sr.approve(admin)
+        self.assertEqual(tpl.last_kwargs['extra_vars'], {'db_name': 'orders', 'db_password': 'hunter2'})
 
 
 class TestSyncStatus(unittest.TestCase):

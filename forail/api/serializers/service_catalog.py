@@ -108,6 +108,16 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
     def get_type(self, obj):
         return 'service_request'
 
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        if isinstance(data.get('extra_vars'), dict):
+            # Survey passwords are stored encrypted and never returned, the
+            # way AWX shows them on a job.
+            for var in obj.catalog_item.survey_password_variables():
+                if var in data['extra_vars']:
+                    data['extra_vars'][var] = '$encrypted$'
+        return data
+
     def get_url(self, obj):
         return obj.get_absolute_url(request=self.context.get('request'))
 

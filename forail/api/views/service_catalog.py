@@ -155,13 +155,15 @@ class ServiceCatalogItemSubmit(APIView):
         ser.is_valid(raise_exception=True)
         data = ser.validated_data
 
-        sr = ServiceRequest.objects.create(
+        sr = ServiceRequest(
             catalog_item=item,
             requested_by=request.user,
             extra_vars=data.get('extra_vars') or {},
             node_survey_data=data.get('node_survey_data') or {},
             justification=data.get('justification') or '',
         )
+        sr.encrypt_survey_passwords()
+        sr.save()
         try:
             sr.submit()
         except DjangoValidationError as e:

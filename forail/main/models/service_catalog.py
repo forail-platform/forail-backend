@@ -17,6 +17,7 @@ from django.utils.timezone import now
 
 from forail.api.versioning import reverse
 from forail.main.models.base import CommonModelNameNotUnique, CreatedModifiedModel
+from forail.main.utils.encryption import decrypt_value, encrypt_value, get_encryption_key, is_encrypted
 
 logger = logging.getLogger('forail.main.models.service_catalog')
 
@@ -100,6 +101,13 @@ class ServiceCatalogItem(CommonModelNameNotUnique):
     @property
     def is_workflow(self):
         return self.workflow_job_template_id is not None
+
+    def survey_password_variables(self):
+        """Survey questions of type password on the underlying template."""
+        tpl = self.underlying_template
+        if tpl is None or not hasattr(tpl, 'survey_password_variables'):
+            return []
+        return tpl.survey_password_variables()
 
     def get_absolute_url(self, request=None):
         return reverse('api:service_catalog_item_detail', kwargs={'pk': self.pk}, request=request)
@@ -271,6 +279,33 @@ class ServiceRequest(CreatedModifiedModel):
         ])
         return self
 
+    # ------------------------------------------------------------------
+    # Survey passwords
+    # ------------------------------------------------------------------
+
+    def encrypt_survey_passwords(self):
+        """Encrypt survey password answers before the request is stored.
+
+        The request waits for an approver with the answers in it. They used
+        to sit in the database in plaintext, and the API returned them to
+        anyone who could read the request.
+        """
+        extra_vars = dict(self.extra_vars or {})
+        for var in self.catalog_item.survey_password_variables():
+            value = extra_vars.get(var)
+            if value not in (None, '') and not is_encrypted(value):
+                extra_vars[var] = encrypt_value(str(value))
+        self.extra_vars = extra_vars
+
+    def decrypted_extra_vars(self):
+        extra_vars = dict(self.extra_vars or {})
+        key = None
+        for var in self.catalog_item.survey_password_variables():
+            if is_encrypted(extra_vars.get(var)):
+                key = key or get_encryption_key('value', pk=None)
+                extra_vars[var] = decrypt_value(key, extra_vars[var])
+        return extra_vars
+
     def _launch(self):
         """Launch the underlying JT/WFJT and link the resulting UnifiedJob."""
         template = self.catalog_item.underlying_template
@@ -280,7 +315,7 @@ class ServiceRequest(CreatedModifiedModel):
             return None
 
         kwargs = {
-            'extra_vars': self.extra_vars or {},
+            'extra_vars': self.decrypted_extra_vars(),
             '_eager_fields': {'launch_type': 'manual', 'created_by': self.requested_by},
         }
         if self.catalog_item.is_workflow and self.node_survey_data:
