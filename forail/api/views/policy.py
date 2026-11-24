@@ -10,6 +10,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from forail.api.query_params import date_param
+from forail.api.scoping import job_scoped
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -130,7 +131,7 @@ class PolicyDecisionList(ListAPIView):
 
     def get_queryset(self):
         qs = PolicyDecision.objects.select_related('policy', 'unified_job', 'triggered_by').all()
-        qs = _org_filtered(qs, self.request.user)
+        qs = job_scoped(qs, self.request.user)
         params = self.request.query_params
         if params.get('decision'):
             qs = qs.filter(decision=params['decision'])
@@ -150,4 +151,4 @@ class PolicyDecisionDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered(PolicyDecision.objects.all(), self.request.user)
+        return job_scoped(PolicyDecision.objects.all(), self.request.user)
