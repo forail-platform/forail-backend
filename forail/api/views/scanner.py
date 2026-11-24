@@ -3,13 +3,13 @@
 import logging
 
 from django.db.models import Q
-from django.utils.dateparse import parse_date, parse_datetime
 
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -52,6 +52,8 @@ def _results_filtered(qs, user):
 
 
 class ScannerList(ListCreateAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('applies_to',)
     model = Scanner
     ordering = ('name',)
 
@@ -103,6 +105,8 @@ class ScannerToggle(APIView):
 
 
 class ScanResultList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
     model = ScanResult
     permission_classes = [IsAuthenticated]
     ordering = ('-created',)
@@ -120,10 +124,8 @@ class ScanResultList(ListAPIView):
             qs = qs.filter(scanner_id=params['scanner'])
         if params.get('unified_job'):
             qs = qs.filter(unified_job_id=params['unified_job'])
-        if params.get('since'):
-            since = parse_datetime(params['since']) or parse_date(params['since'])
-            if since is None:
-                raise ValidationError({'since': 'Expected an ISO 8601 date or date-time.'})
+        since = date_param(params, 'since')
+        if since:
             qs = qs.filter(created__gte=since)
         return qs
 

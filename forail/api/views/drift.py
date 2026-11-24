@@ -7,7 +7,6 @@ from datetime import timedelta
 
 from django.db.models import Count, Q
 from django.http import HttpResponse
-from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.timezone import now
 
 from rest_framework import status
@@ -15,6 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
 from forail.api.serializers.drift import (
     HostFactSnapshotSerializer,
@@ -63,21 +63,6 @@ def _rule_filtered_qs(qs, user):
     if user.is_superuser or getattr(user, 'is_system_auditor', False):
         return qs
     return qs.filter(organization_id__in=user.organizations.values_list('id', flat=True))
-
-
-def _when(params, name):
-    """A date or datetime query parameter, or None. Anything else is a 400.
-
-    Handing the raw string to the ORM raised Django's ValidationError,
-    which DRF does not translate -- a 500 for ?date_from=yesterday.
-    """
-    raw = params.get(name)
-    if not raw:
-        return None
-    value = parse_datetime(raw) or parse_date(raw)
-    if value is None:
-        raise ValidationError({name: 'Expected an ISO 8601 date or date-time.'})
-    return value
 
 
 def _pk(data, name):
@@ -163,10 +148,10 @@ class DriftDetectionList(ListAPIView):
                 qs = qs.filter(acknowledged=True)
             elif ack in ('false', '0'):
                 qs = qs.filter(acknowledged=False)
-        detected_from = _when(params, 'detected_at__gte')
+        detected_from = date_param(params, 'detected_at__gte')
         if detected_from:
             qs = qs.filter(detected_at__gte=detected_from)
-        detected_to = _when(params, 'detected_at__lte')
+        detected_to = date_param(params, 'detected_at__lte')
         if detected_to:
             qs = qs.filter(detected_at__lte=detected_to)
         if params.get('search'):
@@ -409,10 +394,10 @@ class DriftExportView(APIView):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):
             qs = qs.filter(severity=params['severity'])
-        date_from = _when(params, 'date_from')
+        date_from = date_param(params, 'date_from')
         if date_from:
             qs = qs.filter(detected_at__gte=date_from)
-        date_to = _when(params, 'date_to')
+        date_to = date_param(params, 'date_to')
         if date_to:
             qs = qs.filter(detected_at__lte=date_to)
 

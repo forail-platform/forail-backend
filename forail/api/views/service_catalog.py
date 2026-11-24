@@ -174,6 +174,8 @@ class ServiceCatalogItemSubmit(APIView):
 
 
 class ServiceRequestList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('mine',)
     model = ServiceRequest
     permission_classes = [IsAuthenticated]
     ordering = ('-created',)

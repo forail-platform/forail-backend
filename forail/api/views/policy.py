@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -37,6 +38,8 @@ def _org_filtered(qs, user, org_field='organization_id'):
 
 
 class PolicyList(ListCreateAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('applies_to',)
     model = Policy
     ordering = ('name',)
 
@@ -116,6 +119,8 @@ class PolicyTest(APIView):
 
 
 class PolicyDecisionList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
     model = PolicyDecision
     permission_classes = [IsAuthenticated]
     ordering = ('-created',)
@@ -133,8 +138,9 @@ class PolicyDecisionList(ListAPIView):
             qs = qs.filter(policy_id=params['policy'])
         if params.get('unified_job'):
             qs = qs.filter(unified_job_id=params['unified_job'])
-        if params.get('since'):
-            qs = qs.filter(created__gte=params['since'])
+        since = date_param(params, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 

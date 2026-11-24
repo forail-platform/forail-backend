@@ -220,6 +220,12 @@ def test_who_lists_requests(get, pending, requester, approver, org_admin, collea
         assert _ids(get('/api/v2/service_catalog_items/%s/requests/' % item.pk, user=u, expect=200)) == []
 
 
+def test_mine_filter(get, pending, post, item, colleague, approver):
+    _submit(post, item, colleague)
+    assert len(_ids(get('/api/v2/service_requests/', user=approver, expect=200))) == 2
+    assert _ids(get('/api/v2/service_requests/?mine=1', user=colleague, expect=200)) != [pending.pk]
+
+
 # ---------------------------------------------------------------- passwords
 
 

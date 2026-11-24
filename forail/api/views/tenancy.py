@@ -6,6 +6,7 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated, IsAdminUser, AllowAny
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param
 from forail.api.generics import (
     ListAPIView,
     ListCreateAPIView,
@@ -103,6 +104,8 @@ class TenantRecalculate(APIView):
 
 
 class TenantQuotaEventList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
     model = TenantQuotaEvent
     serializer_class = TenantQuotaEventSerializer
     permission_classes = [IsAuthenticated, IsAdminUser]
@@ -117,13 +120,16 @@ class TenantQuotaEventList(ListAPIView):
             qs = qs.filter(quota_kind=p['quota_kind'])
         if p.get('decision'):
             qs = qs.filter(decision=p['decision'])
-        if p.get('since'):
-            qs = qs.filter(created__gte=p['since'])
+        since = date_param(p, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 
 class TenantIsolationEventList(ListAPIView):
     """GET /api/v2/tenant_isolation_events/ — filterable isolation audit log."""
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
 
     model = TenantIsolationEvent
     serializer_class = TenantIsolationEventSerializer
@@ -141,8 +147,9 @@ class TenantIsolationEventList(ListAPIView):
             qs = qs.filter(accessed_organization_id=p['accessed_organization'])
         if p.get('blocked'):
             qs = qs.filter(blocked=p['blocked'].lower() in ('1', 'true', 'yes'))
-        if p.get('since'):
-            qs = qs.filter(created__gte=p['since'])
+        since = date_param(p, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 
