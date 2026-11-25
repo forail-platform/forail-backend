@@ -17,6 +17,7 @@ from datetime import timedelta
 
 from django.contrib.auth import login
 from django.contrib.auth.models import User
+from django.db.models import Q
 from django.utils.timezone import now
 
 from rest_framework import status
@@ -34,6 +35,7 @@ from forail.main.models.webauthn import (
 logger = logging.getLogger('forail.api.views.webauthn')
 
 CHALLENGE_TTL_SECONDS = 300  # 5 minutes
+SESSION_CHALLENGE_KEY = 'webauthn_authentication_challenge'
 
 
 def _b64u(data: bytes) -> str:
@@ -130,6 +132,7 @@ class WebAuthnRegisterBegin(APIView):
         try:
             from webauthn import generate_registration_options, options_to_json
             from webauthn.helpers.structs import (
+                PublicKeyCredentialDescriptor,
                 AuthenticatorSelectionCriteria,
                 ResidentKeyRequirement,
                 UserVerificationRequirement,
@@ -154,7 +157,7 @@ class WebAuthnRegisterBegin(APIView):
             user_name=user.username,
             user_display_name=user.get_full_name() or user.username,
             exclude_credentials=[
-                {'id': bytes(c), 'type': 'public-key'} for c in existing
+                PublicKeyCredentialDescriptor(id=bytes(c)) for c in existing
             ],
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.PREFERRED,
@@ -210,7 +213,7 @@ class WebAuthnRegisterComplete(APIView):
             )
         except Exception as e:
             logger.warning('WebAuthn registration verification failed: %s', e)
-            return Response({'detail': f'Verification failed: {e}'}, status=400)
+            return Response({'detail': 'Security key verification failed.'}, status=400)
 
         cred = WebAuthnCredential.objects.create(
             user=user,
@@ -239,7 +242,7 @@ class WebAuthnAuthenticateBegin(APIView):
     def post(self, request, *args, **kwargs):
         try:
             from webauthn import generate_authentication_options, options_to_json
-            from webauthn.helpers.structs import UserVerificationRequirement
+            from webauthn.helpers.structs import PublicKeyCredentialDescriptor, UserVerificationRequirement
         except ImportError:
             return Response(
                 {'detail': 'webauthn package is not installed.'},
@@ -253,17 +256,14 @@ class WebAuthnAuthenticateBegin(APIView):
         user = None
         allow_credentials = []
         if username:
-            try:
-                user = User.objects.get(username=username)
-                allow_credentials = [
-                    {'id': bytes(c), 'type': 'public-key'}
-                    for c in WebAuthnCredential.objects.filter(user=user).values_list(
-                        'credential_id', flat=True
-                    )
-                ]
-            except User.DoesNotExist:
-                # Don't leak whether the user exists; emit empty allow list.
-                pass
+            # An unknown username gets an empty allow list, like a user
+            # with no keys.
+            user = User.objects.filter(username=username).first()
+        if user is not None:
+            allow_credentials = [
+                PublicKeyCredentialDescriptor(id=bytes(c))
+                for c in WebAuthnCredential.objects.filter(user=user).values_list('credential_id', flat=True)
+            ]
 
         opts = generate_authentication_options(
             rp_id=_rp_id(request),
@@ -271,11 +271,15 @@ class WebAuthnAuthenticateBegin(APIView):
             user_verification=UserVerificationRequirement.PREFERRED,
         )
 
-        WebAuthnAuthenticationChallenge.objects.create(
+        challenge = WebAuthnAuthenticationChallenge.objects.create(
             user=user,
             challenge=opts.challenge,
             expires_at=now() + timedelta(seconds=CHALLENGE_TTL_SECONDS),
         )
+        # The assertion is checked against this browser's challenge and no
+        # other. It used to be the newest unexpired one on the server, so
+        # two people signing in at once broke each other's attempt.
+        request.session[SESSION_CHALLENGE_KEY] = challenge.pk
 
         import json
         return Response(json.loads(options_to_json(opts)))
@@ -311,12 +315,12 @@ class WebAuthnAuthenticateComplete(APIView):
         except WebAuthnCredential.DoesNotExist:
             return Response({'detail': 'Unknown credential.'}, status=400)
 
-        # Find a fresh challenge for the matching user (or any user-less one)
+        # The challenge this session began with, still fresh, issued either
+        # for this credential's user or for nobody in particular.
         challenge_obj = (
             WebAuthnAuthenticationChallenge.objects
-            .filter(expires_at__gte=now())
-            .filter(user__in=[stored.user, None])
-            .order_by('-created_at')
+            .filter(pk=request.session.get(SESSION_CHALLENGE_KEY), expires_at__gte=now())
+            .filter(Q(user=stored.user) | Q(user__isnull=True))
             .first()
         )
         if challenge_obj is None:
@@ -333,7 +337,11 @@ class WebAuthnAuthenticateComplete(APIView):
             )
         except Exception as e:
             logger.warning('WebAuthn assertion verification failed: %s', e)
-            return Response({'detail': f'Verification failed: {e}'}, status=400)
+            return Response({'detail': 'Security key verification failed.'}, status=400)
+
+        # A verified challenge is spent, whatever happens next.
+        challenge_obj.delete()
+        request.session.pop(SESSION_CHALLENGE_KEY, None)
 
         # Replay protection guard
         if is_replay(stored.sign_count, verification.new_sign_count):
@@ -342,10 +350,15 @@ class WebAuthnAuthenticateComplete(APIView):
             )
             return Response({'detail': 'Replay detected.'}, status=400)
 
+        # A deactivated account's keys are deactivated with it. login() does
+        # not check is_active -- authenticate() does, and this flow skips it.
+        if not stored.user.is_active:
+            logger.warning('WebAuthn assertion for inactive user=%s refused', stored.user_id)
+            return Response({'detail': 'Security key verification failed.'}, status=400)
+
         stored.sign_count = verification.new_sign_count
         stored.last_used_at = now()
         stored.save(update_fields=['sign_count', 'last_used_at', 'modified'])
-        challenge_obj.delete()
 
         # Branch: MFA-pending session vs passwordless first-factor
         session = request.session
@@ -355,6 +368,9 @@ class WebAuthnAuthenticateComplete(APIView):
             session.modified = True
             return Response({'mfa_satisfied': True, 'username': stored.user.username})
 
-        # Passwordless first-factor: actually log the user in
-        login(request, stored.user, backend='django.contrib.auth.backends.ModelBackend')
+        # Passwordless first-factor: actually log the user in. The backend
+        # must be one listed in AUTHENTICATION_BACKENDS, or Django cannot
+        # load the user back from the session and the login lasts exactly
+        # one response -- which is what ModelBackend did here.
+        login(request, stored.user, backend='forail.main.backends.AWXModelBackend')
         return Response({'logged_in': True, 'username': stored.user.username})
