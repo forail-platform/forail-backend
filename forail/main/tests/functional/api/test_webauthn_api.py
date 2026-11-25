@@ -183,3 +183,55 @@ def test_unknown_credential(assertion_ok):
     c = _client()
     c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json')
     assert c.post('/api/v2/webauthn/authenticate/complete/', _assertion(), format='json').status_code == 400
+
+
+# ------------------------------------------------------- organization MFA
+
+
+@pytest.fixture
+def strict_org(alice):
+    org = Organization.objects.create(name='strict', webauthn_required='all')
+    org.member_role.members.add(alice)
+    return org
+
+
+def test_required_key_actually_blocks_the_api(strict_org, alice):
+    # The middleware used to flag the session and let every request
+    # through, leaving enforcement to a frontend page nothing navigated to.
+    c = _client(alice)
+    r = c.get('/api/v2/organizations/')
+    assert r.status_code == 403
+    assert r.json()['mfa_required'] is True
+    # What the sign-in flow itself needs stays reachable.
+    assert c.get('/api/v2/me/').status_code == 200
+    assert c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json').status_code == 200
+
+
+def test_mfa_begin_offers_the_pending_users_keys(strict_org, key):
+    c = _client(key.user)
+    c.get('/api/v2/organizations/')  # flags the session
+    opts = c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json').json()
+    assert [cr['id'] for cr in opts['allowCredentials']] == [CRED_B64]
+
+
+def test_satisfying_mfa_sticks(strict_org, key, assertion_ok):
+    # Completing the assertion cleared the flag, and the very next request
+    # set it again: the user could never get past the challenge.
+    c = _client(key.user)
+    assert c.get('/api/v2/organizations/').status_code == 403
+    c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json')
+    assert c.post('/api/v2/webauthn/authenticate/complete/', _assertion(), format='json').json()['mfa_satisfied'] is True
+    assert c.get('/api/v2/organizations/').status_code == 200
+    assert c.get('/api/v2/organizations/').status_code == 200
+
+
+def test_admins_only_requirement_covers_implicit_admins(user, key):
+    # Org admins hold admin_role, which implies member_role without a row
+    # in member_role.members. The middleware only looked at that row.
+    org = Organization.objects.create(name='admins-only', webauthn_required='admins')
+    org.admin_role.members.add(key.user)
+    assert _client(key.user).get('/api/v2/organizations/').status_code == 403
+
+
+def test_no_requirement_no_challenge(alice):
+    assert _client(alice).get('/api/v2/organizations/').status_code == 200

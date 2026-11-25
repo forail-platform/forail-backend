@@ -255,7 +255,13 @@ class WebAuthnAuthenticateBegin(APIView):
 
         user = None
         allow_credentials = []
-        if username:
+        pending_user_id = request.session.get('mfa_pending_user') if request.session.get('mfa_pending') else None
+        if pending_user_id:
+            # Second factor: the user is already known from the password
+            # step, so offer their keys rather than asking the browser for
+            # any discoverable credential.
+            user = User.objects.filter(pk=pending_user_id).first()
+        elif username:
             # An unknown username gets an empty allow list, like a user
             # with no keys.
             user = User.objects.filter(username=username).first()
@@ -365,6 +371,9 @@ class WebAuthnAuthenticateComplete(APIView):
         if session.get('mfa_pending') and session.get('mfa_pending_user') == stored.user_id:
             session['mfa_pending'] = False
             session.pop('mfa_pending_user', None)
+            # Without this the middleware re-evaluated the requirement on
+            # the next request and flagged the session again.
+            session['mfa_satisfied_for'] = stored.user_id
             session.modified = True
             return Response({'mfa_satisfied': True, 'username': stored.user.username})
 
@@ -373,4 +382,6 @@ class WebAuthnAuthenticateComplete(APIView):
         # load the user back from the session and the login lasts exactly
         # one response -- which is what ModelBackend did here.
         login(request, stored.user, backend='forail.main.backends.AWXModelBackend')
+        # The key is the second factor as well as the first.
+        request.session['mfa_satisfied_for'] = stored.user_id
         return Response({'logged_in': True, 'username': stored.user.username})

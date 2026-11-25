@@ -25,6 +25,7 @@ from django.conf import settings
 from django.contrib.auth import logout
 from django.db.migrations.recorder import MigrationRecorder
 from django.db import connection
+from django.http import JsonResponse
 from django.shortcuts import redirect
 from django.utils.deprecation import MiddlewareMixin
 from django.urls import reverse, resolve
@@ -201,9 +202,11 @@ class WebAuthnMfaEnforcementMiddleware(MiddlewareMixin):
                 return
 
         session = request.session
-        if session.get('mfa_pending'):
-            # Already flagged — let the frontend handle it
-            return
+        if session.get('mfa_pending') and session.get('mfa_pending_user') == user.id:
+            # Until 2026-11 this returned and let the request through: the
+            # flag was all there was, and nothing in the UI acted on it, so
+            # a required security key was never actually required.
+            return self._challenge()
 
         if session.get('mfa_satisfied_for') == user.id:
             return
@@ -217,11 +220,12 @@ class WebAuthnMfaEnforcementMiddleware(MiddlewareMixin):
         is_admin = user.is_superuser or user.admin_of_organizations.exists() if hasattr(user, 'admin_of_organizations') else user.is_superuser
 
         # If any of the user's orgs require WebAuthn for this user, enforce.
+        # access_qs, not member_role__members: an org admin is a member
+        # through admin_role and has no row of their own in member_role.
         try:
-            org_settings = Organization.objects.filter(
-                member_role__members=user,
-            ).values_list('webauthn_required', flat=True)
+            org_settings = Organization.access_qs(user, 'member').values_list('webauthn_required', flat=True)
         except Exception:
+            logger.exception('Could not read the WebAuthn requirement for user %s', user.pk)
             org_settings = []
 
         required = any(is_webauthn_required(s, is_admin) for s in org_settings)
@@ -234,6 +238,15 @@ class WebAuthnMfaEnforcementMiddleware(MiddlewareMixin):
         session['mfa_pending'] = True
         session['mfa_pending_user'] = user.id
         session.modified = True
+        return self._challenge()
+
+    @staticmethod
+    def _challenge():
+        # The UI sends the user to its security-key page on this response.
+        return JsonResponse(
+            {'detail': 'Your organization requires a security key to finish signing in.', 'mfa_required': True},
+            status=403,
+        )
 
 
 class URLModificationMiddleware(MiddlewareMixin):
