@@ -425,28 +425,57 @@ def validate_provisioning_payload(payload):
     if not admin_password or len(str(admin_password)) < 8:
         errors.append('admin_password must be at least 8 characters')
 
-    quota = payload.get('quota') or {}
+    errors.extend(validate_quota(payload.get('quota') or {}))
+
+    errors.extend(validate_branding(payload.get('branding') or {}))
+    return errors
+
+
+def validate_quota(quota):
+    """Errors for a quota object; empty list means valid. None or 0 means unlimited."""
     if not isinstance(quota, dict):
-        errors.append('quota must be an object')
-        quota = {}
-    for q_field in ('max_concurrent_jobs', 'max_daily_launches', 'max_hosts', 'max_storage_mb'):
+        return ['quota must be an object']
+    errors = []
+    for q_field in ('max_concurrent_jobs', 'max_daily_launches', 'max_hosts', 'max_storage_mb', 'api_rate_limit'):
         if q_field in quota and quota[q_field] is not None:
             v = quota[q_field]
+            if isinstance(v, bool):
+                errors.append(f'{q_field} must be an integer')
+                continue
             try:
                 iv = int(v)
-                if iv < 0:
-                    errors.append(f'{q_field} must be >= 0')
             except (TypeError, ValueError):
                 errors.append(f'{q_field} must be an integer')
+                continue
+            if iv < 0:
+                errors.append(f'{q_field} must be >= 0')
+    return errors
 
-    branding = payload.get('branding') or {}
+
+def validate_branding(branding, tenant_pk=None):
+    """Errors for a branding object; ``tenant_pk`` is the tenant being edited, if any.
+
+    The logo is put on the public sign-in page, so it must be an http(s)
+    URL. A custom domain picks the tenant whose branding that page shows,
+    so two tenants cannot share one.
+    """
     if not isinstance(branding, dict):
-        errors.append('branding must be an object')
-        branding = {}
+        return ['branding must be an object']
+    errors = []
     for c_field in ('primary_color', 'secondary_color'):
         v = branding.get(c_field)
-        if v:
-            if not is_valid_hex_color(v):
-                errors.append(f'{c_field} must be a valid hex color like #RRGGBB')
+        if v and not is_valid_hex_color(v):
+            errors.append(f'{c_field} must be a valid hex color like #RRGGBB')
+    logo = branding.get('logo_url')
+    if logo and not str(logo).lower().startswith(('https://', 'http://')):
+        errors.append('logo_url must be an http:// or https:// URL')
+    domain = normalize_host(branding.get('custom_domain'))
+    if domain:
+        from forail.main.models import Organization
 
+        taken = Organization.objects.filter(is_tenant_root=True, tenant_custom_domain=domain)
+        if tenant_pk is not None:
+            taken = taken.exclude(pk=tenant_pk)
+        if taken.exists():
+            errors.append(f'custom_domain {domain} is already used by another tenant')
     return errors

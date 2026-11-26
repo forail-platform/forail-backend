@@ -5,7 +5,7 @@ import logging
 from django.contrib.auth.models import User
 from django.db import transaction
 
-from forail.main.tenancy.helpers import validate_provisioning_payload
+from forail.main.tenancy.helpers import normalize_host, validate_provisioning_payload
 
 logger = logging.getLogger('forail.main.tenancy.provisioning')
 
@@ -42,7 +42,9 @@ def provision_tenant(payload):
         tenant_logo_url=branding.get('logo_url', '') or '',
         tenant_primary_color=branding.get('primary_color', '') or '',
         tenant_secondary_color=branding.get('secondary_color', '') or '',
-        tenant_custom_domain=branding.get('custom_domain', '') or '',
+        # Stored the way the branding lookup normalises the Host header;
+        # stored as typed, 'Acme.example.com' never matched.
+        tenant_custom_domain=normalize_host(branding.get('custom_domain')),
         tenant_contact_email=payload.get('contact_email', '') or '',
     )
 

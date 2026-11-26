@@ -102,11 +102,24 @@ def test_provisioning_refuses_to_reuse_an_account(post, admin, tenant):
         {'quota': {'max_hosts': -1}},
         {'quota': {'max_hosts': 'lots'}},
         {'branding': {'primary_color': 'red'}},
+        {'branding': {'logo_url': 'javascript:alert(1)'}},
     ],
 )
 def test_provisioning_validates(post, admin, bad):
     post('/api/v2/tenants/', _payload(**bad), admin, expect=400)
     assert not Organization.objects.filter(name='Acme').exists()
+
+
+def test_custom_domain_is_stored_normalised(post, get, admin):
+    post('/api/v2/tenants/', _payload(branding={'custom_domain': 'Acme.Example.COM.'}), admin, expect=201)
+    # The branding lookup normalises the Host header; a domain stored as
+    # typed never matched it.
+    assert get('/api/v2/branding/?host=acme.example.com:443', user=None, expect=200).data['name'] == 'Acme'
+
+
+def test_custom_domain_belongs_to_one_tenant(post, admin, tenant):
+    payload = _payload(name='Copycat', admin_username='copycat-admin', branding={'custom_domain': 'ACME.example.com'})
+    post('/api/v2/tenants/', payload, admin, expect=400)
 
 
 # -------------------------------------------------------------- updating
@@ -117,6 +130,29 @@ def test_patch_quota_and_branding(patch, admin, tenant):
     assert data['quota']['max_hosts'] == 250
     assert data['quota']['max_concurrent_jobs'] == 5  # untouched
     assert data['branding']['secondary_color'] == '#abcdef'
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        {'quota': {'max_hosts': -5}},
+        {'quota': {'max_hosts': 'lots'}},
+        {'branding': {'primary_color': 'blue'}},
+        {'branding': {'logo_url': 'javascript:alert(1)'}},
+    ],
+)
+def test_patch_validates_like_provisioning(patch, admin, tenant, bad):
+    # Update used to write whatever arrived: a string quota was a database
+    # error (500), a negative one was stored.
+    patch('/api/v2/tenants/%s/' % tenant.pk, bad, admin, expect=400)
+    tenant.refresh_from_db()
+    assert tenant.tenant_max_hosts == 100
+    assert tenant.tenant_primary_color == '#112233'
+
+
+def test_patch_cannot_take_another_tenants_domain(post, patch, admin, tenant):
+    other = post('/api/v2/tenants/', _payload(name='Beta', admin_username='beta-admin', branding={}), admin, expect=201).data
+    patch('/api/v2/tenants/%s/' % other['id'], {'branding': {'custom_domain': 'acme.example.com'}}, admin, expect=400)
 
 
 def test_zero_quota_means_unlimited(patch, admin, tenant):
