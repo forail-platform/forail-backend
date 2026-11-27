@@ -138,12 +138,14 @@ def build_context() -> RuleContext:
     def _tenant_usage():
         from forail.main.models import Organization
         out = []
-        qs = Organization.objects.filter(is_tenant_root=True)
+        qs = Organization.objects.filter(is_tenant_root=True).select_related('tenant_usage')
         for org in qs:
             limit = getattr(org, 'tenant_max_concurrent_jobs', 0) or 0
             if limit <= 0:
                 continue
-            current = getattr(org, 'tenant_current_concurrent_jobs', 0) or 0
+            # Organization has no live counter of its own; TenantUsage does.
+            usage = getattr(org, 'tenant_usage', None)
+            current = getattr(usage, 'concurrent_jobs_count', 0) or 0
             pct = (current / limit) * 100.0
             out.append((getattr(org, 'name', 'unknown'), pct))
         return out
