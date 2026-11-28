@@ -1,7 +1,10 @@
 """EDA (Event-Driven Automation) API views."""
 
+import ipaddress
 import logging
 from hashlib import sha1
+
+from django.conf import settings
 
 from django.utils.encoding import force_bytes
 from django.utils.translation import gettext_lazy as _
@@ -267,6 +270,38 @@ class OutboundWebhookTest(APIView):
 # Public webhook receiver (no auth required)
 # ---------------------------------------------------------------------------
 
+MAX_WEBHOOK_BYTES = 1_048_576
+MAX_HEADER_CHARS = 256
+SIGNATURE_HEADERS = (
+    'HTTP_X_HUB_SIGNATURE', 'HTTP_X_HUB_SIGNATURE_256',
+    'HTTP_X_GITLAB_TOKEN', 'HTTP_X_GITLAB_EVENT',
+    'HTTP_X_GITHUB_EVENT', 'HTTP_X_GITHUB_DELIVERY',
+    'HTTP_X_FORAIL_SIGNATURE', 'CONTENT_TYPE',
+    'HTTP_X_REQUEST_ID',
+)
+SECRET_HEADERS = {'X-Gitlab-Token'}
+
+
+def _header_name(meta_key):
+    return meta_key.replace('HTTP_', '').replace('_', '-').title()
+
+
+def _source_ip(request):
+    """The caller's address, by the platform's REMOTE_HOST_HEADERS, if it is one.
+
+    The receiver used to trust the first X-Forwarded-For entry, which the
+    caller writes: any string, so a recorded IP meant nothing -- and one
+    that was not an address made the insert fail with a 500.
+    """
+    for key in getattr(settings, 'REMOTE_HOST_HEADERS', ['REMOTE_ADDR']):
+        for candidate in str(request.META.get(key, '')).split(','):
+            candidate = candidate.strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+    return None
+
 class EDAWebhookReceiver(APIView):
     """
     Public endpoint that receives inbound webhooks and dispatches them
@@ -292,71 +327,71 @@ class EDAWebhookReceiver(APIView):
         except EventRule.DoesNotExist:
             raise PermissionDenied
 
-        # Extract useful headers
-        relevant_headers = {}
-        for key in ('HTTP_X_HUB_SIGNATURE', 'HTTP_X_HUB_SIGNATURE_256',
-                     'HTTP_X_GITLAB_TOKEN', 'HTTP_X_GITLAB_EVENT',
-                     'HTTP_X_GITHUB_EVENT', 'HTTP_X_GITHUB_DELIVERY',
-                     'HTTP_X_FORAIL_SIGNATURE', 'CONTENT_TYPE',
-                     'HTTP_X_REQUEST_ID', 'HTTP_X_FORWARDED_FOR'):
-            if key in request.META:
-                # Convert Django META keys to standard header format
-                header_name = key.replace('HTTP_', '').replace('_', '-').title()
-                relevant_headers[header_name] = request.META[key]
-
-        # Get source IP
-        source_ip = (
-            request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
-            or request.META.get('REMOTE_ADDR')
-        )
-
-        # Ensure body is read
+        # Size first: everything below, including the failure log, would
+        # otherwise read and store whatever an anonymous caller sends.
         body = request.body
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return Response(
+                {'error': 'Payload too large (max 1MB).'},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+
+        headers_for_check = {}
+        for key in SIGNATURE_HEADERS:
+            if key in request.META:
+                headers_for_check[_header_name(key)] = request.META[key]
+        # What is kept on the event log: never the GitLab token, which is the
+        # rule's webhook key in plain text, and never an unbounded value.
+        relevant_headers = {
+            name: str(value)[:MAX_HEADER_CHARS] for name, value in headers_for_check.items() if name not in SECRET_HEADERS
+        }
+        source_ip = _source_ip(request)
 
         # Verify signature
         try:
-            rule.check_signature(body, relevant_headers)
+            rule.check_signature(body, headers_for_check)
         except ValueError as e:
-            # Log the failed attempt
+            # Record the attempt, not what the caller sent: anyone who knows
+            # the path can post here, and each failure used to store the
+            # whole body.
             EventLog.objects.create(
                 event_rule=rule,
                 source_ip=source_ip,
-                payload=request.data if hasattr(request, 'data') else {},
+                payload={},
                 headers=relevant_headers,
                 status='signature_failed',
-                error_detail=str(e),
+                error_detail=str(e)[:200],
             )
             raise PermissionDenied
+
+        # Every source this receiver understands sends a JSON object; a list
+        # or a string used to crash the field lookups below.
+        if not isinstance(request.data, dict):
+            return Response({'error': 'Payload must be a JSON object.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Extract event type and GUID based on source type
         event_type = self._extract_event_type(request, rule.source_type)
         event_guid = self._extract_event_guid(request, rule.source_type, body)
 
-        # Deduplication check
+        # Deduplication check. 'received' counts too: a redelivery that
+        # arrives while the first copy is still queued used to fire twice.
         if event_guid and EventLog.objects.filter(
             event_rule=rule,
             event_guid=event_guid,
-            status__in=['matched', 'action_fired'],
+            status__in=['received', 'matched', 'action_fired'],
         ).exists():
             return Response(
                 {'message': 'Event previously received.'},
                 status=status.HTTP_202_ACCEPTED,
             )
 
-        # Limit payload size (1MB)
-        if len(body) > 1_048_576:
-            return Response(
-                {'error': 'Payload too large (max 1MB).'},
-                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            )
-
         # Create event log
         event_log = EventLog.objects.create(
             event_rule=rule,
             source_ip=source_ip,
-            event_type=event_type,
-            event_guid=event_guid,
-            payload=request.data if hasattr(request, 'data') else {},
+            event_type=event_type[:128],
+            event_guid=event_guid[:256],
+            payload=request.data,
             headers=relevant_headers,
             status='received',
         )
@@ -376,13 +411,13 @@ class EDAWebhookReceiver(APIView):
         elif source_type == 'webhook_gitlab':
             return request.META.get('HTTP_X_GITLAB_EVENT', '')
         elif source_type == 'alertmanager':
-            return request.data.get('status', 'alert') if hasattr(request, 'data') else ''
+            return str(request.data.get('status', 'alert'))
         elif source_type == 'pagerduty':
             messages = request.data.get('messages', []) if hasattr(request, 'data') else []
-            if messages:
-                return messages[0].get('event', '')
+            if messages and isinstance(messages, list) and isinstance(messages[0], dict):
+                return str(messages[0].get('event', ''))
             return ''
-        return request.data.get('event_type', '') if hasattr(request, 'data') else ''
+        return str(request.data.get('event_type', ''))
 
     def _extract_event_guid(self, request, source_type, body):
         if source_type == 'webhook_github':
@@ -394,4 +429,4 @@ class EDAWebhookReceiver(APIView):
             return h.hexdigest()
         elif source_type in ('alertmanager', 'pagerduty', 'datadog', 'cloudwatch'):
             return request.META.get('HTTP_X_REQUEST_ID', '')
-        return request.META.get('HTTP_X_REQUEST_ID', '') or request.data.get('event_id', '') if hasattr(request, 'data') else ''
+        return request.META.get('HTTP_X_REQUEST_ID', '') or str(request.data.get('event_id', ''))
