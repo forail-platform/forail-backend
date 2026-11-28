@@ -7,7 +7,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from forail.api.permissions import IsSystemAdminOrAuditor
-from forail.api.query_params import date_param
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import (
     ListAPIView,
     ListCreateAPIView,
@@ -125,7 +125,7 @@ class TenantQuotaEventList(ListAPIView):
         qs = TenantQuotaEvent.objects.all()
         p = self.request.query_params
         if p.get('organization'):
-            qs = qs.filter(organization_id=p['organization'])
+            qs = qs.filter(organization_id=id_param(p, 'organization'))
         if p.get('quota_kind'):
             qs = qs.filter(quota_kind=p['quota_kind'])
         if p.get('decision'):
@@ -150,11 +150,11 @@ class TenantIsolationEventList(ListAPIView):
         qs = TenantIsolationEvent.objects.all()
         p = self.request.query_params
         if p.get('user'):
-            qs = qs.filter(user_id=p['user'])
+            qs = qs.filter(user_id=id_param(p, 'user'))
         if p.get('user_organization'):
-            qs = qs.filter(user_organization_id=p['user_organization'])
+            qs = qs.filter(user_organization_id=id_param(p, 'user_organization'))
         if p.get('accessed_organization'):
-            qs = qs.filter(accessed_organization_id=p['accessed_organization'])
+            qs = qs.filter(accessed_organization_id=id_param(p, 'accessed_organization'))
         if p.get('blocked'):
             qs = qs.filter(blocked=p['blocked'].lower() in ('1', 'true', 'yes'))
         since = date_param(p, 'since')

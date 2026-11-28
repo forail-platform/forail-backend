@@ -1,0 +1,70 @@
+"""EDA API: event logs, and bad input to the EDA list views.
+
+Rule and webhook CRUD is covered with the other configuration objects in
+test_forail_config_rbac.py; the public receiver in eda/test_receiver.py.
+"""
+
+import pytest
+
+from forail.main.models import Organization
+from forail.main.models.eda import EventLog, EventRule
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def rule(organization):
+    return EventRule.objects.create(name='alerts', organization=organization, webhook_path='alerts', actions=[], conditions=[])
+
+
+@pytest.fixture
+def event(rule):
+    return EventLog.objects.create(event_rule=rule, event_type='alert', status='received',
+                                   payload={'labels': {'db_password_hint': 'in vault'}}, headers={'X-Request-Id': 'r1'})
+
+
+@pytest.fixture
+def outsider(user):
+    u = user('outsider')
+    Organization.objects.create(name='other-org').member_role.members.add(u)
+    return u
+
+
+def _ids(r):
+    return [o['id'] for o in r.data['results']]
+
+
+def test_members_list_events_without_payloads(get, org_member, event):
+    r = get('/api/v2/event_logs/', user=org_member, expect=200)
+    assert _ids(r) == [event.pk]
+    assert 'payload' not in r.data['results'][0]
+
+
+def test_other_organizations_list_nothing(get, outsider, event):
+    assert _ids(get('/api/v2/event_logs/', user=outsider, expect=200)) == []
+
+
+def test_event_log_filters(get, admin, rule, event):
+    EventLog.objects.create(event_rule=rule, status='signature_failed')
+    assert len(_ids(get('/api/v2/event_logs/?event_rule=%s' % rule.pk, user=admin, expect=200))) == 2
+    assert _ids(get('/api/v2/event_logs/?status=received', user=admin, expect=200)) == [event.pk]
+    assert len(_ids(get('/api/v2/event_logs/?created__gte=2020-01-01', user=admin, expect=200))) == 2
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        '/api/v2/event_logs/?event_rule=abc',
+        '/api/v2/event_logs/?created__gte=garbage',
+        '/api/v2/event_rules/?organization=abc',
+        '/api/v2/outbound_webhooks/?organization=abc',
+        '/api/v2/fact_snapshots/?host=abc',
+        '/api/v2/drift_alerts/?alert_rule=abc',
+        '/api/v2/scan_results/?scanner=abc',
+        '/api/v2/policy_decisions/?policy=abc',
+        '/api/v2/service_requests/?catalog_item=abc',
+        '/api/v2/tenant_isolation_events/?user=abc',
+    ],
+)
+def test_a_non_numeric_id_is_a_400_not_a_500(get, admin, url):
+    get(url, user=admin, expect=400)

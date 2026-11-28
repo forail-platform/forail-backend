@@ -9,6 +9,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from forail.api.query_params import id_param
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -62,7 +63,7 @@ class ServiceCatalogItemList(ListCreateAPIView):
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         return qs
 
 
@@ -198,7 +199,7 @@ class ServiceRequestList(ListAPIView):
         if params.get('status'):
             qs = qs.filter(status=params['status'])
         if params.get('catalog_item'):
-            qs = qs.filter(catalog_item_id=params['catalog_item'])
+            qs = qs.filter(catalog_item_id=id_param(params, 'catalog_item'))
         return qs
 
 

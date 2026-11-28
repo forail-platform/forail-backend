@@ -14,7 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from forail.api.query_params import date_param
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
 from forail.api.serializers.drift import (
     HostFactSnapshotSerializer,
@@ -100,11 +100,11 @@ class HostFactSnapshotList(ListAPIView):
 
         params = self.request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('job'):
-            qs = qs.filter(job_id=params['job'])
+            qs = qs.filter(job_id=id_param(params, 'job'))
         return qs
 
 
@@ -135,9 +135,9 @@ class DriftDetectionList(ListAPIView):
 
         params = self.request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('category'):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):
@@ -214,7 +214,7 @@ class DriftAlertRuleList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('enabled') is not None:
@@ -272,9 +272,9 @@ class DriftAlertList(ListAPIView):
 
         params = self.request.query_params
         if params.get('alert_rule'):
-            qs = qs.filter(alert_rule_id=params['alert_rule'])
+            qs = qs.filter(alert_rule_id=id_param(params, 'alert_rule'))
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('notification_status'):
             qs = qs.filter(notification_status=params['notification_status'])
         return qs
@@ -387,9 +387,9 @@ class DriftExportView(APIView):
 
         params = request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('category'):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):

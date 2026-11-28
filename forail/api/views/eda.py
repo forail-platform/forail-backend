@@ -7,7 +7,6 @@ from hashlib import sha1
 from django.conf import settings
 
 from django.utils.encoding import force_bytes
-from django.utils.translation import gettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework import status
@@ -15,6 +14,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
 from forail.api.serializers.eda import (
     EventRuleSerializer,
@@ -46,7 +46,7 @@ class EventRuleList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('source_type'):
             qs = qs.filter(source_type=params['source_type'])
         if params.get('enabled') is not None:
@@ -178,15 +178,17 @@ class EventLogList(ListAPIView):
 
         params = self.request.query_params
         if params.get('event_rule'):
-            qs = qs.filter(event_rule_id=params['event_rule'])
+            qs = qs.filter(event_rule_id=id_param(params, 'event_rule'))
         if params.get('status'):
             qs = qs.filter(status=params['status'])
         if params.get('source_type'):
             qs = qs.filter(source_type=params['source_type'])
-        if params.get('created__gte'):
-            qs = qs.filter(created__gte=params['created__gte'])
-        if params.get('created__lte'):
-            qs = qs.filter(created__lte=params['created__lte'])
+        created_from = date_param(params, 'created__gte')
+        if created_from:
+            qs = qs.filter(created__gte=created_from)
+        created_to = date_param(params, 'created__lte')
+        if created_to:
+            qs = qs.filter(created__lte=created_to)
         if params.get('search'):
             qs = qs.filter(event_rule_name__icontains=params['search'])
         return qs
@@ -220,7 +222,7 @@ class OutboundWebhookList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         return qs

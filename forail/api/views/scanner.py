@@ -9,7 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
-from forail.api.query_params import date_param
+from forail.api.query_params import date_param, id_param
 from forail.api.scoping import job_scoped
 from forail.api.generics import (
     ListCreateAPIView,
@@ -59,7 +59,7 @@ class ScannerList(ListCreateAPIView):
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('tool'):
             qs = qs.filter(tool=params['tool'])
         if params.get('applies_to'):
@@ -106,9 +106,9 @@ class ScanResultList(ListAPIView):
         if params.get('status'):
             qs = qs.filter(status=params['status'])
         if params.get('scanner'):
-            qs = qs.filter(scanner_id=params['scanner'])
+            qs = qs.filter(scanner_id=id_param(params, 'scanner'))
         if params.get('unified_job'):
-            qs = qs.filter(unified_job_id=params['unified_job'])
+            qs = qs.filter(unified_job_id=id_param(params, 'unified_job'))
         since = date_param(params, 'since')
         if since:
             qs = qs.filter(created__gte=since)

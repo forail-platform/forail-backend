@@ -22,3 +22,16 @@ def date_param(params, name):
     if value is None:
         raise ValidationError({name: 'Expected an ISO 8601 date or date-time.'})
     return value
+
+
+def id_param(params, name):
+    """A primary key from ``params[name]``. Anything but digits is a 400.
+
+    ``qs.filter(host_id='abc')`` raises ValueError while the query is being
+    built -- inside get_queryset, before any validation -- so every Forail
+    list view answered ``?host=abc`` with a 500.
+    """
+    raw = str(params.get(name, '')).strip()
+    if not raw.isdigit():
+        raise ValidationError({name: 'Expected a numeric id.'})
+    return int(raw)
