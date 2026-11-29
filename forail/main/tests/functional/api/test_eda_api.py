@@ -75,3 +75,22 @@ def test_event_log_filters(get, admin, rule, event):
 )
 def test_a_non_numeric_id_is_a_400_not_a_500(get, admin, url):
     get(url, user=admin, expect=400)
+
+
+@pytest.mark.parametrize('target', ['abc', [1], {'id': 1}, True, -3])
+def test_an_action_target_that_is_not_an_id_is_a_400(post, organization, org_admin, target):
+    # The access check looked the target up before the serializer ran, so
+    # filter(pk='abc') raised and the create was a 500.
+    payload = {'name': 'r', 'organization': organization.pk, 'webhook_path': 'r', 'source_type': 'webhook_generic',
+               'actions': [{'action_type': 'launch_job_template', 'target_id': target}]}
+    post('/api/v2/event_rules/', payload, org_admin, expect=400)
+
+
+def test_action_extra_vars_must_be_an_object(post, organization, admin):
+    from forail.main.models import JobTemplate, Project
+
+    project = Project.objects.create(name='p', organization=organization, scm_type='git', scm_url='localhost')
+    jt = JobTemplate.objects.create(name='jt', project=project, playbook='x.yml')
+    payload = {'name': 'r', 'organization': organization.pk, 'webhook_path': 'r', 'source_type': 'webhook_generic',
+               'actions': [{'action_type': 'launch_job_template', 'target_id': jt.pk, 'extra_vars': 'a=b'}]}
+    post('/api/v2/event_rules/', payload, admin, expect=400)

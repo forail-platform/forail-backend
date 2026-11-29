@@ -92,8 +92,13 @@ class EventRuleSerializer(serializers.ModelSerializer):
                     f"Action {i} has invalid action_type '{action_type}'. "
                     f"Valid types: {', '.join(valid_types)}"
                 )
-            if not action.get('target_id'):
+            target = action.get('target_id')
+            if not target:
                 raise serializers.ValidationError(f"Action {i} missing 'target_id'.")
+            if isinstance(target, bool) or not str(target).isdigit():
+                raise serializers.ValidationError(f"Action {i} has a 'target_id' that is not an id.")
+            if 'extra_vars' in action and not isinstance(action['extra_vars'], dict):
+                raise serializers.ValidationError(f"Action {i} 'extra_vars' must be an object.")
         return value
 
     def validate_webhook_path(self, value):

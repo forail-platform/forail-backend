@@ -92,8 +92,10 @@ class EventRuleAccess(OrganizationConfigAccess):
             target = self.ACTION_TARGETS.get(action.get('action_type'))
             if target is None or not action.get('target_id'):
                 continue
+            if isinstance(action['target_id'], bool) or not str(action['target_id']).isdigit():
+                continue  # the serializer rejects it with a 400; filter(pk='abc') was a 500
             Model, method = target
-            instance = Model.objects.filter(pk=action['target_id']).first()
+            instance = Model.objects.filter(pk=int(action['target_id'])).first()
             if instance is None:
                 return False
             if method == 'start':
