@@ -40,6 +40,13 @@ def test_members_list_events_without_payloads(get, org_member, event):
     assert 'payload' not in r.data['results'][0]
 
 
+def test_payload_is_for_admins_and_auditors(get, admin, system_auditor, org_admin, org_auditor, org_member, outsider, event):
+    for u in (admin, system_auditor, org_admin, org_auditor):
+        assert get('/api/v2/event_logs/%s/' % event.pk, user=u, expect=200).data['payload']['labels']
+    for u in (org_member, outsider):
+        get('/api/v2/event_logs/%s/' % event.pk, user=u, expect=404)
+
+
 def test_other_organizations_list_nothing(get, outsider, event):
     assert _ids(get('/api/v2/event_logs/', user=outsider, expect=200)) == []
 

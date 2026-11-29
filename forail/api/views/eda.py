@@ -23,6 +23,7 @@ from forail.api.serializers.eda import (
     EventLogListSerializer,
     OutboundWebhookSerializer,
 )
+from forail.main.models import Organization
 from forail.main.models.eda import EventRule, EventLog, OutboundWebhook
 
 logger = logging.getLogger('forail.api.views.eda')
@@ -195,6 +196,13 @@ class EventLogList(ListAPIView):
 
 
 class EventLogDetail(RetrieveAPIView):
+    """One event with its payload and headers.
+
+    The payload is whatever the sender posted -- a GitHub push, an alert
+    with its labels and annotations -- so the detail is for the people who
+    oversee the organization: its admins and auditors. Members still see
+    the list, which carries no payload.
+    """
     model = EventLog
     serializer_class = EventLogSerializer
     permission_classes = [IsAuthenticated]
@@ -203,8 +211,7 @@ class EventLogDetail(RetrieveAPIView):
         qs = EventLog.objects.all()
         user = self.request.user
         if not (user.is_superuser or getattr(user, 'is_system_auditor', False)):
-            user_org_ids = user.organizations.values_list('id', flat=True)
-            qs = qs.filter(organization_id__in=user_org_ids)
+            qs = qs.filter(organization_id__in=Organization.accessible_pk_qs(user, 'auditor_role'))
         return qs
 
 
