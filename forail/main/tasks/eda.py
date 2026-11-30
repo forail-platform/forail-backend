@@ -193,6 +193,28 @@ def _execute_action(action_config, event_log, rule):
     return result
 
 
+def _prompted_vars(template, extra_vars, rule):
+    """The rule's own extra_vars, as far as the template would accept them at launch.
+
+    A rule launches as the system, so these used to reach the job whatever
+    the template allowed: a template with variable prompting off, or a
+    survey, could be overridden by anyone who could save a rule pointing at
+    it. They now go through the same check /launch/ applies; what the
+    template would refuse is dropped and logged. The forail_eda_* variables
+    are added afterwards regardless -- the counterpart of the awx_webhook_*
+    variables AWX's own webhooks inject.
+    """
+    if not extra_vars:
+        return {}
+    accepted, rejected, _errors = template.accept_or_ignore_variables(dict(extra_vars), _exclude_errors=('required',))
+    if rejected:
+        logger.warning(
+            'EventRule %s: template %s does not prompt for %s; not passing them',
+            rule.pk, template.pk, ', '.join(sorted(rejected)),
+        )
+    return accepted
+
+
 def _launch_job_template(template_id, extra_vars, event_log, rule):
     """Launch a JobTemplate, injecting webhook event data as extra vars."""
     from forail.main.models import JobTemplate
@@ -200,7 +222,7 @@ def _launch_job_template(template_id, extra_vars, event_log, rule):
     template = JobTemplate.objects.get(pk=template_id)
 
     # Merge user extra_vars with event payload
-    merged_vars = dict(extra_vars or {})
+    merged_vars = _prompted_vars(template, extra_vars, rule)
     merged_vars['forail_eda_event_type'] = event_log.event_type
     merged_vars['forail_eda_event_guid'] = event_log.event_guid
     merged_vars['forail_eda_rule_name'] = rule.name
@@ -226,7 +248,7 @@ def _launch_workflow(template_id, extra_vars, event_log, rule):
 
     template = WorkflowJobTemplate.objects.get(pk=template_id)
 
-    merged_vars = dict(extra_vars or {})
+    merged_vars = _prompted_vars(template, extra_vars, rule)
     merged_vars['forail_eda_event_type'] = event_log.event_type
     merged_vars['forail_eda_event_guid'] = event_log.event_guid
     merged_vars['forail_eda_rule_name'] = rule.name
