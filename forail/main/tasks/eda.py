@@ -73,6 +73,15 @@ def evaluate_event_rule(event_log_id):
         logger.info("EventRule %s conditions not matched for EventLog %s", rule.pk, event_log.pk)
         return
 
+    # The early is_throttled() check spares the condition evaluation; this
+    # is the one that decides, atomically, which of two concurrent events
+    # gets to fire.
+    if not rule.claim_firing():
+        event_log.status = 'throttled'
+        event_log.save(update_fields=['conditions_matched', 'condition_results', 'status'])
+        logger.info("EventRule %s throttled (claimed by a concurrent event)", rule.pk)
+        return
+
     event_log.status = 'matched'
     event_log.save(update_fields=['conditions_matched', 'condition_results', 'status'])
 

@@ -126,3 +126,21 @@ def test_redelivery_while_the_first_is_queued_is_not_fired_twice(organization, n
     assert r.status_code == 202 and r.data == {'message': 'Event previously received.'}
     assert EventLog.objects.filter(event_rule=rule).count() == 1
     assert no_dispatch.call_count == 1
+
+
+def test_throttle_is_claimed_once_by_concurrent_events(organization):
+    # Two workers evaluating two events at once both loaded the rule before
+    # either had fired, both saw is_throttled() == False, and both fired.
+    rule = _rule(organization)
+    rule.throttle_seconds = 300
+    rule.save()
+    first, second = EventRule.objects.get(pk=rule.pk), EventRule.objects.get(pk=rule.pk)
+    assert first.is_throttled() is False and second.is_throttled() is False
+    assert first.claim_firing() is True
+    assert second.claim_firing() is False
+
+
+def test_unthrottled_rule_always_fires(organization):
+    rule = _rule(organization)
+    assert rule.claim_firing() is True
+    assert rule.claim_firing() is True
