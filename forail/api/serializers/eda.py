@@ -1,6 +1,8 @@
 """EDA (Event-Driven Automation) serializers for the Forail API."""
 
 from rest_framework import serializers
+
+from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
 from jinja2 import sandbox, TemplateSyntaxError
 
 from forail.main.models.eda import EventRule, EventLog, OutboundWebhook
@@ -246,6 +248,22 @@ class OutboundWebhookSerializer(serializers.ModelSerializer):
         if obj.organization:
             res['organization'] = f'/api/v2/organizations/{obj.organization_id}/'
         return res
+
+    def validate_target_url(self, value):
+        # The name is resolved again at send time; here, refuse what is
+        # refused whatever DNS says (metadata, loopback, literal addresses).
+        try:
+            check_url(value, resolve=False)
+        except DestinationRefused as e:
+            raise serializers.ValidationError(str(e))
+        return value
+
+    def validate_custom_headers(self, value):
+        try:
+            check_headers(value or {})
+        except DestinationRefused as e:
+            raise serializers.ValidationError(str(e))
+        return value
 
     def validate_events(self, value):
         if not isinstance(value, list):

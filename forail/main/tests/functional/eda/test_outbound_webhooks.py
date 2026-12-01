@@ -86,7 +86,16 @@ def test_a_webhook_failure_never_breaks_notifications(organization, mocker, djan
     _notify(job, 'succeeded', django_capture_on_commit_callbacks)  # must not raise
 
 
+@pytest.fixture
+def public_dns(mocker):
+    # The sender resolves the host before every send (test_outbound_destinations.py).
+    from forail.main.utils import outbound
+
+    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
+
+
 @pytest.mark.django_db
+@pytest.mark.usefixtures('public_dns')
 def test_send_posts_a_signed_payload_and_records_the_result(organization, mocker):
     import hashlib
     import hmac
@@ -113,6 +122,7 @@ def test_send_posts_a_signed_payload_and_records_the_result(organization, mocker
 
 
 @pytest.mark.django_db
+@pytest.mark.usefixtures('public_dns')
 def test_a_failed_send_is_recorded(organization, mocker):
     import requests
 

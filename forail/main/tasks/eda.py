@@ -337,6 +337,7 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
     import requests
 
     from forail.main.models.eda import OutboundWebhook
+    from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
 
     try:
         webhook = OutboundWebhook.objects.get(pk=outbound_webhook_id)
@@ -361,8 +362,21 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
         headers['X-Forail-Signature'] = f'sha256={mac.hexdigest()}'
 
     try:
-        response = requests.post(webhook.url, data=payload_bytes, headers=headers, verify=webhook.ssl_verify, timeout=30)
-        response.raise_for_status()
+        # Checked again here, not only when saved: the name may resolve
+        # somewhere else by now. Redirects are not followed -- a 30x to
+        # http://169.254.169.254/ would undo the check -- and the response
+        # body is never read.
+        check_url(webhook.url)
+        check_headers(webhook.custom_headers or {})
+        response = requests.post(
+            webhook.url, data=payload_bytes, headers=headers, verify=webhook.ssl_verify, timeout=30, allow_redirects=False, stream=True
+        )
+        try:
+            if response.is_redirect is True:
+                raise DestinationRefused(f'webhook answered with a redirect ({response.status_code}); redirects are not followed')
+            response.raise_for_status()
+        finally:
+            response.close()
 
         webhook.last_status = 'success'
         webhook.last_sent_at = now()

@@ -1,0 +1,105 @@
+"""Outbound webhooks: where an org admin can make the platform send a request.
+
+The admin picks the URL; the platform's backend makes the request from
+inside the deployment. Without a check that is a way to reach the cloud
+metadata service or the platform's own loopback services, and to read the
+answers back through last_status / last_error.
+"""
+
+import pytest
+import requests
+from django.test import override_settings
+
+from forail.main.models.eda import OutboundWebhook
+from forail.main.tasks import eda as eda_tasks
+from forail.main.utils import outbound
+
+pytestmark = pytest.mark.django_db
+
+
+def _payload(org, url, **extra):
+    p = {'name': 'hook', 'organization': org.pk, 'target_url': url, 'events': ['job.failed']}
+    p.update(extra)
+    return p
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        'http://169.254.169.254/latest/meta-data/',
+        'http://[fe80::1]/',
+        'http://127.0.0.1:8013/',
+        'http://localhost/api/v2/',
+        'http://app.localhost/',
+        'http://[::1]/',
+        'http://0.0.0.0/',
+        'ftp://files.example.com/',
+    ],
+)
+def test_refused_destinations(post, organization, org_admin, url):
+    post('/api/v2/outbound_webhooks/', _payload(organization, url), org_admin, expect=400)
+
+
+def test_private_networks_are_allowed_unless_blocked(post, organization, org_admin):
+    post('/api/v2/outbound_webhooks/', _payload(organization, 'https://10.20.30.40/hook'), org_admin, expect=201)
+    with override_settings(OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS=True):
+        post('/api/v2/outbound_webhooks/', _payload(organization, 'https://10.20.30.41/hook', name='other'), org_admin, expect=400)
+
+
+@pytest.mark.parametrize('headers', [{'Host': 'internal'}, {'X-Forail-Signature': 'forged'}, {'X-Ok': 'a\r\nInjected: 1'}, {'Content-Length': '0'}, 'Authorization: x'])
+def test_reserved_or_malformed_custom_headers(post, organization, org_admin, headers):
+    post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers=headers), org_admin, expect=400)
+
+
+def test_ordinary_custom_header_is_fine(post, organization, org_admin):
+    post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers={'Authorization': 'Bearer t'}), org_admin, expect=201)
+
+
+# ------------------------------------------------------------------ sending
+
+
+class _Response:
+    def __init__(self, status=200, redirect=False):
+        self.status_code = status
+        self.is_redirect = redirect
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code))
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def hook(organization):
+    return OutboundWebhook.objects.create(name='h', organization=organization, url='https://hooks.example.com/x', events=['job.failed'])
+
+
+def test_name_that_now_resolves_to_metadata_is_refused_at_send(hook, mocker):
+    # Saved while hooks.example.com pointed somewhere public; resolved
+    # again before every send.
+    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('169.254.169.254', 443))])
+    post = mocker.patch.object(requests, 'post')
+    eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
+    assert not post.called
+    hook.refresh_from_db()
+    assert hook.last_status == 'failed' and '169.254.169.254' in hook.last_error
+
+
+def test_redirects_are_not_followed(hook, mocker):
+    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
+    post = mocker.patch.object(requests, 'post', return_value=_Response(302, redirect=True))
+    eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
+    assert post.call_args.kwargs['allow_redirects'] is False
+    hook.refresh_from_db()
+    assert hook.last_status == 'failed' and 'redirect' in hook.last_error
+
+
+def test_successful_send_is_signed(hook, mocker):
+    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
+    post = mocker.patch.object(requests, 'post', return_value=_Response(204))
+    eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
+    assert post.call_args.kwargs['headers']['X-Forail-Signature'].startswith('sha256=')
+    hook.refresh_from_db()
+    assert hook.last_status == 'success'
