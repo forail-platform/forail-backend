@@ -1,11 +1,12 @@
 """EDA (Event-Driven Automation) serializers for the Forail API."""
 
+from jinja2 import sandbox, TemplateSyntaxError
 from rest_framework import serializers
 
-from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
-from jinja2 import sandbox, TemplateSyntaxError
-
 from forail.main.models.eda import EventRule, EventLog, OutboundWebhook
+from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
+
+MASK = '$encrypted$'
 
 
 class EventRuleSerializer(serializers.ModelSerializer):
@@ -259,11 +260,29 @@ class OutboundWebhookSerializer(serializers.ModelSerializer):
         return value
 
     def validate_custom_headers(self, value):
+        value = dict(value or {}) if isinstance(value, dict) else value
+        if isinstance(value, dict) and self.instance is not None:
+            # A header sent back as it was shown keeps its stored value, the
+            # way AWX treats $encrypted$ credential inputs.
+            stored = self.instance.custom_headers or {}
+            for name, header_value in list(value.items()):
+                if header_value == MASK and name in stored:
+                    value[name] = stored[name]
         try:
             check_headers(value or {})
         except DestinationRefused as e:
             raise serializers.ValidationError(str(e))
         return value
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Custom headers are how a receiver authenticates the platform --
+        # Authorization: Bearer ..., X-Api-Key -- and the webhook is
+        # readable by every member and auditor of the organization. Names
+        # are shown so the headers can be managed; values never are.
+        if isinstance(data.get('custom_headers'), dict):
+            data['custom_headers'] = {name: MASK for name in data['custom_headers']}
+        return data
 
     def validate_events(self, value):
         if not isinstance(value, list):

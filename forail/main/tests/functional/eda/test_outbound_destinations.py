@@ -103,3 +103,25 @@ def test_successful_send_is_signed(hook, mocker):
     assert post.call_args.kwargs['headers']['X-Forail-Signature'].startswith('sha256=')
     hook.refresh_from_db()
     assert hook.last_status == 'success'
+
+
+# ------------------------------------------------------------------ headers
+
+
+def test_header_values_are_never_shown(post, get, organization, org_admin, org_member):
+    pk = post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers={'Authorization': 'Bearer s3cret'}),
+              org_admin, expect=201).data['id']
+    for u in (org_admin, org_member):
+        data = get('/api/v2/outbound_webhooks/%s/' % pk, user=u, expect=200).data
+        assert data['custom_headers'] == {'Authorization': '$encrypted$'}
+        assert 's3cret' not in str(get('/api/v2/outbound_webhooks/', user=u, expect=200).data)
+    assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer s3cret'}
+
+
+def test_sending_the_mask_back_keeps_the_value(post, patch, organization, org_admin):
+    pk = post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers={'Authorization': 'Bearer s3cret'}),
+              org_admin, expect=201).data['id']
+    patch('/api/v2/outbound_webhooks/%s/' % pk, {'custom_headers': {'Authorization': '$encrypted$', 'X-Team': 'ops'}}, org_admin, expect=200)
+    assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer s3cret', 'X-Team': 'ops'}
+    patch('/api/v2/outbound_webhooks/%s/' % pk, {'custom_headers': {'Authorization': 'Bearer new'}}, org_admin, expect=200)
+    assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer new'}
