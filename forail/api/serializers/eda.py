@@ -245,7 +245,7 @@ class OutboundWebhookSerializer(serializers.ModelSerializer):
         return obj.get_absolute_url(request=self.context.get('request'))
 
     def get_related(self, obj):
-        res = {}
+        res = {'webhook_key': f'/api/v2/outbound_webhooks/{obj.pk}/webhook_key/'}
         if obj.organization:
             res['organization'] = f'/api/v2/organizations/{obj.organization_id}/'
         return res

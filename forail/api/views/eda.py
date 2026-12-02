@@ -70,17 +70,18 @@ class EventRuleDetail(RetrieveUpdateDestroyAPIView):
 class EventRuleWebhookKey(APIView):
     """Get or rotate the webhook key for an EventRule."""
     permission_classes = [IsAuthenticated]
+    key_model = EventRule
 
     def get_object(self):
         pk = self.kwargs['pk']
         try:
-            obj = EventRule.objects.get(pk=pk)
-        except EventRule.DoesNotExist:
+            obj = self.key_model.objects.get(pk=pk)
+        except self.key_model.DoesNotExist:
             raise PermissionDenied
         # The key authenticates inbound webhooks: reading it is as good as
         # being able to fire the rule. Admins only -- not every member, and
         # not a system auditor.
-        if not self.request.user.can_access(EventRule, 'change', obj, None):
+        if not self.request.user.can_access(self.key_model, 'change', obj, None):
             raise PermissionDenied
         return obj
 
@@ -240,6 +241,18 @@ class OutboundWebhookDetail(RetrieveUpdateDestroyAPIView):
     # No get_queryset: the full set, so an object outside the user's
     # organizations is a 403 from the access check, as in the AWX views.
     serializer_class = OutboundWebhookSerializer
+
+class OutboundWebhookKey(EventRuleWebhookKey):
+    """Get or rotate the key an outbound webhook signs its payloads with.
+
+    Every send carries X-Forail-Signature: sha256=HMAC(key, body), and the
+    key was generated on save -- but no endpoint returned it, so no
+    receiver could check a signature and the signing protected nothing.
+    Same rules as an event rule's key: the organization's admins only.
+    """
+
+    key_model = OutboundWebhook
+
 
 class OutboundWebhookTest(APIView):
     """Send a test payload to the outbound webhook URL."""

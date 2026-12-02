@@ -125,3 +125,25 @@ def test_sending_the_mask_back_keeps_the_value(post, patch, organization, org_ad
     assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer s3cret', 'X-Team': 'ops'}
     patch('/api/v2/outbound_webhooks/%s/' % pk, {'custom_headers': {'Authorization': 'Bearer new'}}, org_admin, expect=200)
     assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer new'}
+
+
+# -------------------------------------------------------------- signing key
+
+
+def test_signing_key_is_retrievable_by_admins_only(get, post, organization, org_admin, org_member, org_auditor, system_auditor, hook):
+    url = '/api/v2/outbound_webhooks/%s/webhook_key/' % hook.pk
+    key = get(url, user=org_admin, expect=200).data['webhook_key']
+    assert key == OutboundWebhook.objects.get(pk=hook.pk).webhook_key
+    for u in (org_member, org_auditor, system_auditor):
+        get(url, user=u, expect=403)
+        post(url, {}, u, expect=403)
+
+
+def test_rotating_the_signing_key(post, org_admin, hook):
+    old = hook.webhook_key
+    new = post('/api/v2/outbound_webhooks/%s/webhook_key/' % hook.pk, {}, org_admin, expect=201).data['webhook_key']
+    assert new != old and OutboundWebhook.objects.get(pk=hook.pk).webhook_key == new
+
+
+def test_related_points_at_the_key(get, org_admin, hook):
+    assert get('/api/v2/outbound_webhooks/%s/' % hook.pk, user=org_admin, expect=200).data['related']['webhook_key'].endswith('/webhook_key/')
