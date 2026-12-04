@@ -144,3 +144,24 @@ def test_unthrottled_rule_always_fires(organization):
     rule = _rule(organization)
     assert rule.claim_firing() is True
     assert rule.claim_firing() is True
+
+
+def _github(rule, body, **headers):
+    return _post(rule.webhook_path, body, HTTP_X_GITHUB_EVENT='push', HTTP_X_GITHUB_DELIVERY='d-%d' % len(headers), **headers)
+
+
+def test_github_sha256_signature(organization):
+    rule = _rule(organization, source_type='webhook_github')
+    body = json.dumps({'ref': 'refs/heads/main'}).encode()
+    sig = hmac.new(rule.webhook_key.encode(), body, hashlib.sha256).hexdigest()
+    assert _github(rule, body, HTTP_X_HUB_SIGNATURE_256='sha256=' + sig).status_code == 202
+
+
+def test_github_unknown_algorithm_is_not_treated_as_sha1(organization):
+    rule = _rule(organization, source_type='webhook_github')
+    body = json.dumps({'ref': 'refs/heads/main'}).encode()
+    sha1_sig = hmac.new(rule.webhook_key.encode(), body, hashlib.sha1).hexdigest()
+    # Any prefix but sha256 used to select SHA-1.
+    assert _github(rule, body, HTTP_X_HUB_SIGNATURE='md5=' + sha1_sig).status_code == 403
+    # Legacy sha1= is accepted only when no SHA-256 signature was sent.
+    assert _github(rule, body, HTTP_X_HUB_SIGNATURE='sha1=' + sha1_sig).status_code == 202

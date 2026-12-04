@@ -164,7 +164,15 @@ class EventRule(CommonModelNameNotUnique):
         if '=' not in header_sig:
             raise ValueError("Invalid signature format")
         hash_alg, signature = header_sig.split('=', 1)
-        digestmod = sha256 if hash_alg == 'sha256' else sha1
+        # GitHub sends sha256= in X-Hub-Signature-256 and, for old hooks,
+        # sha1= in X-Hub-Signature. Anything else used to fall through to
+        # SHA-1, so a caller could always pick the weaker digest.
+        if hash_alg == 'sha256':
+            digestmod = sha256
+        elif hash_alg == 'sha1' and not headers.get('X-Hub-Signature-256'):
+            digestmod = sha1
+        else:
+            raise ValueError("Unsupported signature algorithm")
         mac = hmac_mod.new(force_bytes(self.webhook_key), msg=force_bytes(body), digestmod=digestmod)
         if not hmac_mod.compare_digest(force_bytes(mac.hexdigest()), force_bytes(signature)):
             raise ValueError("Signature mismatch")
