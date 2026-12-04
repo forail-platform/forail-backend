@@ -147,3 +147,23 @@ def test_rotating_the_signing_key(post, org_admin, hook):
 
 def test_related_points_at_the_key(get, org_admin, hook):
     assert get('/api/v2/outbound_webhooks/%s/' % hook.pk, user=org_admin, expect=200).data['related']['webhook_key'].endswith('/webhook_key/')
+
+
+def test_the_mask_is_not_a_value(post, patch, organization, org_admin):
+    # A new header, or one renamed, has nothing stored to keep.
+    post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers={'Authorization': '$encrypted$'}),
+         org_admin, expect=400)
+    pk = post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/', custom_headers={'Authorization': 'Bearer t'}),
+              org_admin, expect=201).data['id']
+    patch('/api/v2/outbound_webhooks/%s/' % pk, {'custom_headers': {'X-Renamed': '$encrypted$'}}, org_admin, expect=400)
+    assert OutboundWebhook.objects.get(pk=pk).custom_headers == {'Authorization': 'Bearer t'}
+
+
+def test_masked_headers_do_not_follow_a_new_destination(post, patch, organization, org_admin):
+    pk = post('/api/v2/outbound_webhooks/', _payload(organization, 'https://hooks.example.com/a', custom_headers={'Authorization': 'Bearer s3cret'}),
+              org_admin, expect=201).data['id']
+    # Same host, new path: the mask still keeps the value.
+    patch('/api/v2/outbound_webhooks/%s/' % pk, {'target_url': 'https://hooks.example.com/b', 'custom_headers': {'Authorization': '$encrypted$'}}, org_admin, expect=200)
+    # Another host: the secret has to be typed again.
+    patch('/api/v2/outbound_webhooks/%s/' % pk, {'target_url': 'https://collector.example.net/', 'custom_headers': {'Authorization': '$encrypted$'}}, org_admin, expect=400)
+    assert OutboundWebhook.objects.get(pk=pk).url == 'https://hooks.example.com/b'

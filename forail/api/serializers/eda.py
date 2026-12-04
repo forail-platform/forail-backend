@@ -261,18 +261,36 @@ class OutboundWebhookSerializer(serializers.ModelSerializer):
 
     def validate_custom_headers(self, value):
         value = dict(value or {}) if isinstance(value, dict) else value
-        if isinstance(value, dict) and self.instance is not None:
+        if isinstance(value, dict) and self.instance is not None and not self._target_changes():
             # A header sent back as it was shown keeps its stored value, the
-            # way AWX treats $encrypted$ credential inputs.
+            # way AWX treats $encrypted$ credential inputs -- but only while
+            # the webhook keeps sending to the same place. Otherwise changing
+            # the URL and echoing the mask would deliver secrets nobody can
+            # read any more to a host of the editor's choosing.
             stored = self.instance.custom_headers or {}
             for name, header_value in list(value.items()):
                 if header_value == MASK and name in stored:
                     value[name] = stored[name]
+        if isinstance(value, dict):
+            # Left over: the mask for a header that has no stored value.
+            # Saved, it would be sent to the receiver as a literal token.
+            unknown = sorted(name for name, header_value in value.items() if header_value == MASK)
+            if unknown:
+                raise serializers.ValidationError(f"No stored value to keep for {', '.join(unknown)}; give the header a value.")
         try:
             check_headers(value or {})
         except DestinationRefused as e:
             raise serializers.ValidationError(str(e))
         return value
+
+    def _target_changes(self):
+        new_url = self.initial_data.get('target_url') if isinstance(getattr(self, 'initial_data', None), dict) else None
+        if not new_url:
+            return False
+        from urllib.parse import urlsplit
+
+        old, new = urlsplit(self.instance.url), urlsplit(str(new_url))
+        return (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port)
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
