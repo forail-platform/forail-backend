@@ -191,13 +191,26 @@ class WebAuthnMfaEnforcementMiddleware(MiddlewareMixin):
         '/api/v2/config/',
     )
 
+    # How long "no key is required" is trusted before the organizations are
+    # asked again. Recording it for good meant a session that existed when
+    # an organization turned the requirement on was never challenged.
+    NOT_REQUIRED_TTL = 60
+
+    def _safe_paths(self):
+        prefix = getattr(settings, 'OPTIONAL_API_URLPATTERN_PREFIX', '')
+        if not prefix:
+            return self.SAFE_PATHS
+        # With the optional prefix, /api/<prefix>/v2/webauthn/ is the same
+        # endpoint; not matching it would block the challenge itself.
+        return self.SAFE_PATHS + tuple(p.replace('/api/v2/', f'/api/{prefix}/v2/', 1) for p in self.SAFE_PATHS if p.startswith('/api/v2/'))
+
     def process_request(self, request):
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated:
             return
 
         path = request.path or ''
-        for prefix in self.SAFE_PATHS:
+        for prefix in self._safe_paths():
             if path.startswith(prefix):
                 return
 
@@ -210,27 +223,19 @@ class WebAuthnMfaEnforcementMiddleware(MiddlewareMixin):
 
         if session.get('mfa_satisfied_for') == user.id:
             return
-
-        try:
-            from forail.main.models.webauthn import is_webauthn_required
-            from forail.main.models.organization import Organization
-        except Exception:
+        if session.get('mfa_not_required_for') == user.id and time.time() < session.get('mfa_not_required_until', 0):
             return
 
-        is_admin = user.is_superuser or user.admin_of_organizations.exists() if hasattr(user, 'admin_of_organizations') else user.is_superuser
-
-        # If any of the user's orgs require WebAuthn for this user, enforce.
-        # access_qs, not member_role__members: an org admin is a member
-        # through admin_role and has no row of their own in member_role.
         try:
-            org_settings = Organization.access_qs(user, 'member').values_list('webauthn_required', flat=True)
+            from forail.main.models.webauthn import webauthn_required_for
+
+            required = webauthn_required_for(user)
         except Exception:
             logger.exception('Could not read the WebAuthn requirement for user %s', user.pk)
-            org_settings = []
-
-        required = any(is_webauthn_required(s, is_admin) for s in org_settings)
+            required = False
         if not required:
-            session['mfa_satisfied_for'] = user.id
+            session['mfa_not_required_for'] = user.id
+            session['mfa_not_required_until'] = time.time() + self.NOT_REQUIRED_TTL
             session.modified = True
             return
 

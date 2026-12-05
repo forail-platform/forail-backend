@@ -235,3 +235,43 @@ def test_admins_only_requirement_covers_implicit_admins(user, key):
 
 def test_no_requirement_no_challenge(alice):
     assert _client(alice).get('/api/v2/organizations/').status_code == 200
+
+
+def test_basic_auth_is_no_way_around_a_required_key(strict_org, alice):
+    # The middleware only sees session logins; Basic auth is resolved later,
+    # inside DRF, and used to go straight through.
+    alice.set_password('alice-pw-1')
+    alice.save()
+    c = _client()
+    c.credentials(HTTP_AUTHORIZATION='Basic ' + __import__('base64').b64encode(b'alice:alice-pw-1').decode())
+    # A 401, as for a wrong password. (The API's request setup swallows
+    # the authentication error's own message; the refusal is logged.)
+    assert c.get('/api/v2/organizations/').status_code == 401
+
+
+def test_basic_auth_still_works_without_a_requirement(bob):
+    bob.set_password('bob-pw-1')
+    bob.save()
+    c = _client()
+    c.credentials(HTTP_AUTHORIZATION='Basic ' + __import__('base64').b64encode(b'bob:bob-pw-1').decode())
+    assert c.get('/api/v2/organizations/').status_code == 200
+
+
+def test_turning_the_requirement_on_reaches_existing_sessions(alice, mocker):
+    org = Organization.objects.create(name='later', webauthn_required='none')
+    org.member_role.members.add(alice)
+    c = _client(alice)
+    assert c.get('/api/v2/organizations/').status_code == 200
+    org.webauthn_required = 'all'
+    org.save()
+    # "Not required" is trusted for a minute, not for the life of the session.
+    clock = mocker.patch('forail.main.middleware.time.time', return_value=__import__('time').time() + 120)
+    assert c.get('/api/v2/organizations/').status_code == 403
+    assert clock.called
+
+
+def test_challenge_reachable_under_the_optional_url_prefix(strict_org, alice, settings):
+    settings.OPTIONAL_API_URLPATTERN_PREFIX = 'forail'
+    from forail.main.middleware import WebAuthnMfaEnforcementMiddleware
+
+    assert '/api/forail/v2/webauthn/' in WebAuthnMfaEnforcementMiddleware(lambda r: None)._safe_paths()
