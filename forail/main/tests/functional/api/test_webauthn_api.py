@@ -275,3 +275,22 @@ def test_challenge_reachable_under_the_optional_url_prefix(strict_org, alice, se
     from forail.main.middleware import WebAuthnMfaEnforcementMiddleware
 
     assert '/api/forail/v2/webauthn/' in WebAuthnMfaEnforcementMiddleware(lambda r: None)._safe_paths()
+
+
+def test_passwordless_requires_user_verification(key, assertion_ok):
+    # Before passwordless sign-in worked at all this did not matter; now a
+    # key alone would be both factors.
+    c = _client()
+    opts = c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json').json()
+    assert opts['userVerification'] == 'required'
+    c.post('/api/v2/webauthn/authenticate/complete/', _assertion(), format='json')
+    assert assertion_ok.call_args.kwargs['require_user_verification'] is True
+
+
+def test_second_factor_only_needs_presence(strict_org, key, assertion_ok):
+    c = _client(key.user)
+    c.get('/api/v2/organizations/')
+    opts = c.post('/api/v2/webauthn/authenticate/begin/', {}, format='json').json()
+    assert opts['userVerification'] == 'preferred'
+    c.post('/api/v2/webauthn/authenticate/complete/', _assertion(), format='json')
+    assert assertion_ok.call_args.kwargs['require_user_verification'] is False

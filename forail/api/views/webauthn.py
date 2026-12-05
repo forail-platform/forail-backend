@@ -274,7 +274,9 @@ class WebAuthnAuthenticateBegin(APIView):
         opts = generate_authentication_options(
             rp_id=_rp_id(request),
             allow_credentials=allow_credentials,
-            user_verification=UserVerificationRequirement.PREFERRED,
+            # As a second factor the key only has to be present. As the only
+            # factor it has to prove who is holding it: a PIN or biometric.
+            user_verification=UserVerificationRequirement.PREFERRED if pending_user_id else UserVerificationRequirement.REQUIRED,
         )
 
         challenge = WebAuthnAuthenticationChallenge.objects.create(
@@ -332,6 +334,9 @@ class WebAuthnAuthenticateComplete(APIView):
         if challenge_obj is None:
             return Response({'detail': 'Authentication challenge expired or missing.'}, status=400)
 
+        session = request.session
+        mfa_step = bool(session.get('mfa_pending') and session.get('mfa_pending_user') == stored.user_id)
+
         try:
             verification = verify_authentication_response(
                 credential=credential,
@@ -340,6 +345,9 @@ class WebAuthnAuthenticateComplete(APIView):
                 expected_rp_id=_rp_id(request),
                 credential_public_key=bytes(stored.public_key),
                 credential_current_sign_count=stored.sign_count,
+                # Passwordless: the key is both factors, so a key without
+                # a PIN or biometric -- or a stolen one -- is not enough.
+                require_user_verification=not mfa_step,
             )
         except Exception as e:
             logger.warning('WebAuthn assertion verification failed: %s', e)
@@ -367,8 +375,7 @@ class WebAuthnAuthenticateComplete(APIView):
         stored.save(update_fields=['sign_count', 'last_used_at', 'modified'])
 
         # Branch: MFA-pending session vs passwordless first-factor
-        session = request.session
-        if session.get('mfa_pending') and session.get('mfa_pending_user') == stored.user_id:
+        if mfa_step:
             session['mfa_pending'] = False
             session.pop('mfa_pending_user', None)
             # Without this the middleware re-evaluated the requirement on
