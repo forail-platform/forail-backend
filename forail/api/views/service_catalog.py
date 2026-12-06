@@ -163,7 +163,10 @@ class ServiceCatalogItemSubmit(APIView):
             node_survey_data=data.get('node_survey_data') or {},
             justification=data.get('justification') or '',
         )
-        sr.encrypt_survey_passwords()
+        try:
+            sr.encrypt_survey_passwords()
+        except DjangoValidationError as e:
+            return Response({'detail': ' '.join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
         sr.save()
         try:
             sr.submit()

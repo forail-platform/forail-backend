@@ -222,6 +222,9 @@ class FakeCatalogItem:
     def survey_password_variables(self):
         return self.password_variables
 
+    def node_survey_password_variables(self):
+        return {}
+
 
 class FakeServiceRequest:
     """A duck-typed object that we can run real ServiceRequest methods on."""
@@ -254,6 +257,9 @@ class FakeServiceRequest:
     _check_decider = ServiceRequest._check_decider
     encrypt_survey_passwords = ServiceRequest.encrypt_survey_passwords
     decrypted_extra_vars = ServiceRequest.decrypted_extra_vars
+    decrypted_node_survey_data = ServiceRequest.decrypted_node_survey_data
+    _encrypt = staticmethod(ServiceRequest._encrypt)
+    _decrypt = staticmethod(ServiceRequest._decrypt)
     _launch = ServiceRequest._launch
     sync_status_from_job = ServiceRequest.sync_status_from_job
 
@@ -386,6 +392,13 @@ class TestSurveyPasswords(unittest.TestCase):
         self.assertEqual(sr.extra_vars, {'db_name': 'orders', 'db_password': '$encrypted$hunter2'})
         sr.approve(admin)
         self.assertEqual(tpl.last_kwargs['extra_vars'], {'db_name': 'orders', 'db_password': 'hunter2'})
+
+    def test_already_encrypted_answer_is_refused(self):
+        item = FakeCatalogItem(requires_approval=True, organization=FakeOrg(), template=FakeTemplate())
+        item.password_variables = ['db_password']
+        sr = FakeServiceRequest(item, FakeUser(1), extra_vars={'db_password': '$encrypted$lifted'})
+        with self.assertRaises(_ValidationError):
+            sr.encrypt_survey_passwords()
 
 
 class TestSyncStatus(unittest.TestCase):

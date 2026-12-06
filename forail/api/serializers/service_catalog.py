@@ -116,6 +116,13 @@ class ServiceRequestSerializer(serializers.ModelSerializer):
             for var in obj.catalog_item.survey_password_variables():
                 if var in data['extra_vars']:
                     data['extra_vars'][var] = '$encrypted$'
+        if isinstance(data.get('node_survey_data'), dict):
+            nodes = obj.catalog_item.node_survey_password_variables()
+            for node, answers in data['node_survey_data'].items():
+                if isinstance(answers, dict):
+                    for var in nodes.get(str(node), []):
+                        if var in answers:
+                            answers[var] = '$encrypted$'
         return data
 
     def get_url(self, obj):

@@ -109,6 +109,22 @@ class ServiceCatalogItem(CommonModelNameNotUnique):
             return []
         return tpl.survey_password_variables()
 
+    def node_survey_password_variables(self):
+        """{node key: [password variables]} for a workflow's node surveys.
+
+        A node is addressed by its identifier, or by its id when it has none
+        -- the keys launch_data hands the UI for node_survey_data.
+        """
+        if not self.is_workflow or self.workflow_job_template is None:
+            return {}
+        out = {}
+        for node in self.workflow_job_template.workflow_job_template_nodes.filter(survey_enabled=True):
+            names = [q.get('variable') for q in (node.survey_spec or {}).get('spec', []) if q.get('type') == 'password']
+            if names:
+                for key in {node.identifier, str(node.id)} - {None, ''}:
+                    out[key] = names
+        return out
+
     def get_absolute_url(self, request=None):
         return reverse('api:service_catalog_item_detail', kwargs={'pk': self.pk}, request=request)
 
@@ -283,28 +299,58 @@ class ServiceRequest(CreatedModifiedModel):
     # Survey passwords
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _encrypt(values, names):
+        out = dict(values or {})
+        for var in names:
+            value = out.get(var)
+            if value in (None, ''):
+                continue
+            if is_encrypted(value):
+                # Only this model encrypts. A value that arrives encrypted is
+                # either garbage -- which made approve() crash with a 500 --
+                # or a ciphertext lifted from somewhere else to be decrypted
+                # into someone's job.
+                raise ValidationError(_('Survey answer %s cannot be submitted already encrypted.') % var)
+            out[var] = encrypt_value(str(value))
+        return out
+
+    @staticmethod
+    def _decrypt(values, names, key_holder):
+        out = dict(values or {})
+        for var in names:
+            if is_encrypted(out.get(var)):
+                key_holder.setdefault('key', get_encryption_key('value', pk=None))
+                out[var] = decrypt_value(key_holder['key'], out[var])
+        return out
+
     def encrypt_survey_passwords(self):
         """Encrypt survey password answers before the request is stored.
 
         The request waits for an approver with the answers in it. They used
         to sit in the database in plaintext, and the API returned them to
-        anyone who could read the request.
+        anyone who could read the request. Workflow node surveys included.
         """
-        extra_vars = dict(self.extra_vars or {})
-        for var in self.catalog_item.survey_password_variables():
-            value = extra_vars.get(var)
-            if value not in (None, '') and not is_encrypted(value):
-                extra_vars[var] = encrypt_value(str(value))
-        self.extra_vars = extra_vars
+        self.extra_vars = self._encrypt(self.extra_vars, self.catalog_item.survey_password_variables())
+        nodes = self.catalog_item.node_survey_password_variables()
+        if nodes and isinstance(self.node_survey_data, dict):
+            self.node_survey_data = {
+                node: self._encrypt(answers, nodes.get(str(node), [])) if isinstance(answers, dict) else answers
+                for node, answers in self.node_survey_data.items()
+            }
 
     def decrypted_extra_vars(self):
-        extra_vars = dict(self.extra_vars or {})
-        key = None
-        for var in self.catalog_item.survey_password_variables():
-            if is_encrypted(extra_vars.get(var)):
-                key = key or get_encryption_key('value', pk=None)
-                extra_vars[var] = decrypt_value(key, extra_vars[var])
-        return extra_vars
+        return self._decrypt(self.extra_vars, self.catalog_item.survey_password_variables(), {})
+
+    def decrypted_node_survey_data(self):
+        nodes = self.catalog_item.node_survey_password_variables()
+        if not nodes or not isinstance(self.node_survey_data, dict):
+            return self.node_survey_data
+        holder = {}
+        return {
+            node: self._decrypt(answers, nodes.get(str(node), []), holder) if isinstance(answers, dict) else answers
+            for node, answers in self.node_survey_data.items()
+        }
 
     def _launch(self):
         """Launch the underlying JT/WFJT and link the resulting UnifiedJob."""
@@ -319,7 +365,7 @@ class ServiceRequest(CreatedModifiedModel):
             '_eager_fields': {'launch_type': 'manual', 'created_by': self.requested_by},
         }
         if self.catalog_item.is_workflow and self.node_survey_data:
-            kwargs['node_survey_data'] = self.node_survey_data
+            kwargs['node_survey_data'] = self.decrypted_node_survey_data()
 
         try:
             new_job = template.create_unified_job(**kwargs)

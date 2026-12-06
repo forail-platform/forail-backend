@@ -280,3 +280,25 @@ def test_others_cannot_delete(delete, pending, colleague, system_auditor, outsid
 def test_running_request_cannot_be_deleted(delete, post, instant_item, requester):
     sr = _submit(post, instant_item, requester).data
     delete('/api/v2/service_requests/%s/' % sr['id'], user=requester, expect=400)
+
+
+def test_an_answer_cannot_arrive_already_encrypted(post, item, requester):
+    # Garbage made approve() crash with a 500; a real ciphertext lifted from
+    # elsewhere would have been decrypted into the job.
+    r = _submit(post, item, requester, expect=400, extra_vars={'db_name': 'x', 'db_password': '$encrypted$AESCBC$Z0FBQUFB'})
+    assert 'already encrypted' in r.data['detail']
+    assert not ServiceRequest.objects.exists()
+
+
+def test_workflow_node_survey_passwords_are_protected(post, get, organization, requester, admin):
+    from forail.main.models import WorkflowJobTemplate
+
+    wfjt = WorkflowJobTemplate.objects.create(name='provision', organization=organization)
+    node = wfjt.workflow_job_template_nodes.create(identifier='db', survey_enabled=True, survey_spec=SURVEY)
+    wf_item = ServiceCatalogItem.objects.create(name='Stack', organization=organization, workflow_job_template=wfjt, requires_approval=True)
+    data = _submit(post, wf_item, requester, extra_vars={}, node_survey_data={'db': {'db_name': 'o', 'db_password': 'hunter2'}}).data
+    assert data['node_survey_data'] == {'db': {'db_name': 'o', 'db_password': '$encrypted$'}}
+    stored = ServiceRequest.objects.get(pk=data['id']).node_survey_data
+    assert stored['db']['db_password'].startswith('$encrypted$') and 'hunter2' not in str(stored)
+    assert ServiceRequest.objects.get(pk=data['id']).decrypted_node_survey_data()['db']['db_password'] == 'hunter2'
+    assert node.pk
