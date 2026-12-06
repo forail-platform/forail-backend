@@ -7,7 +7,6 @@ answers back through last_status / last_error.
 """
 
 import pytest
-import requests
 from django.test import override_settings
 
 from forail.main.models.eda import OutboundWebhook
@@ -58,51 +57,86 @@ def test_ordinary_custom_header_is_fine(post, organization, org_admin):
 # ------------------------------------------------------------------ sending
 
 
-class _Response:
-    def __init__(self, status=200, redirect=False):
-        self.status_code = status
-        self.is_redirect = redirect
+@pytest.fixture
+def hook(organization):
+    return OutboundWebhook.objects.create(name='h', organization=organization, url='https://hooks.example.com/x?a=1', events=['job.failed'])
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(str(self.status_code))
+
+def _resolve_to(mocker, *addresses):
+    return mocker.patch.object(outbound.socket, 'getaddrinfo', side_effect=[[(2, 1, 6, '', (a, 443))] for a in addresses])
+
+
+class _Pool:
+    """Stands in for urllib3's connection pool and records how it was built."""
+
+    instances = []
+
+    def __init__(self, host, **kwargs):
+        self.host, self.kwargs, self.requests = host, kwargs, []
+        _Pool.instances.append(self)
+
+    def urlopen(self, method, url, **kwargs):
+        self.requests.append((method, url, kwargs))
+        return type('R', (), {'status': _Pool.status, 'release_conn': lambda self: None})()
 
     def close(self):
         pass
 
 
 @pytest.fixture
-def hook(organization):
-    return OutboundWebhook.objects.create(name='h', organization=organization, url='https://hooks.example.com/x', events=['job.failed'])
+def pool(mocker):
+    import urllib3
+
+    _Pool.instances, _Pool.status = [], 204
+    mocker.patch.object(urllib3, 'HTTPSConnectionPool', _Pool)
+    mocker.patch.object(urllib3, 'HTTPConnectionPool', _Pool)
+    return _Pool
 
 
-def test_name_that_now_resolves_to_metadata_is_refused_at_send(hook, mocker):
-    # Saved while hooks.example.com pointed somewhere public; resolved
-    # again before every send.
-    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('169.254.169.254', 443))])
-    post = mocker.patch.object(requests, 'post')
+def test_connects_to_the_address_it_checked(hook, mocker, pool):
+    # A name with a zero TTL could answer a public address to the check and
+    # the metadata service to the request. The request now goes to the
+    # checked address; the name is kept for Host, SNI and the certificate.
+    _resolve_to(mocker, '93.184.216.34', '169.254.169.254')
     eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
-    assert not post.called
+    (p,) = pool.instances
+    assert p.host == '93.184.216.34'
+    assert p.kwargs['server_hostname'] == 'hooks.example.com' and p.kwargs['assert_hostname'] == 'hooks.example.com'
+    method, target, kwargs = p.requests[0]
+    assert (method, target) == ('POST', '/x?a=1')
+    assert kwargs['headers']['Host'] == 'hooks.example.com'
+    assert kwargs['redirect'] is False
+    assert kwargs['headers']['X-Forail-Signature'].startswith('sha256=')
+    hook.refresh_from_db()
+    assert hook.last_status == 'success'
+
+
+def test_name_that_now_resolves_to_metadata_is_refused_at_send(hook, mocker, pool):
+    _resolve_to(mocker, '169.254.169.254')
+    eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
+    assert pool.instances == []
     hook.refresh_from_db()
     assert hook.last_status == 'failed' and '169.254.169.254' in hook.last_error
 
 
-def test_redirects_are_not_followed(hook, mocker):
-    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
-    post = mocker.patch.object(requests, 'post', return_value=_Response(302, redirect=True))
+def test_redirects_are_not_followed(hook, mocker, pool):
+    _resolve_to(mocker, '93.184.216.34')
+    pool.status = 302
     eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
-    assert post.call_args.kwargs['allow_redirects'] is False
     hook.refresh_from_db()
     assert hook.last_status == 'failed' and 'redirect' in hook.last_error
 
 
-def test_successful_send_is_signed(hook, mocker):
-    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
-    post = mocker.patch.object(requests, 'post', return_value=_Response(204))
-    eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'test'})
-    assert post.call_args.kwargs['headers']['X-Forail-Signature'].startswith('sha256=')
-    hook.refresh_from_db()
-    assert hook.last_status == 'success'
+def test_ipv4_mapped_metadata_address_is_refused():
+    with pytest.raises(outbound.DestinationRefused):
+        outbound.check_url('http://[::ffff:169.254.169.254]/')
+
+
+def test_carrier_grade_nat_counts_as_internal():
+    outbound.check_url('http://100.64.1.1/', resolve=False)  # allowed by default
+    with override_settings(OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS=True):
+        with pytest.raises(outbound.DestinationRefused):
+            outbound.check_url('http://100.64.1.1/', resolve=False)
 
 
 # ------------------------------------------------------------------ headers

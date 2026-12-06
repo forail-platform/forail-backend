@@ -332,12 +332,8 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
         outbound_webhook_id: ID of the OutboundWebhook configuration
         job_data: Dict with job status information to send
     """
-    # requests, not httpx: httpx is not a dependency of Forail and is not in
-    # the image, so every send failed with ModuleNotFoundError.
-    import requests
-
     from forail.main.models.eda import OutboundWebhook
-    from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
+    from forail.main.utils.outbound import DestinationRefused, check_headers, post_pinned
 
     try:
         webhook = OutboundWebhook.objects.get(pk=outbound_webhook_id)
@@ -363,27 +359,21 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
 
     try:
         # Checked again here, not only when saved: the name may resolve
-        # somewhere else by now. Redirects are not followed -- a 30x to
-        # http://169.254.169.254/ would undo the check -- and the response
-        # body is never read.
-        check_url(webhook.url)
+        # somewhere else by now -- and post_pinned connects to the address
+        # it checked, so it cannot resolve somewhere else a second time.
         check_headers(webhook.custom_headers or {})
-        response = requests.post(
-            webhook.url, data=payload_bytes, headers=headers, verify=webhook.ssl_verify, timeout=30, allow_redirects=False, stream=True
-        )
-        try:
-            if response.is_redirect is True:
-                raise DestinationRefused(f'webhook answered with a redirect ({response.status_code}); redirects are not followed')
-            response.raise_for_status()
-        finally:
-            response.close()
+        status_code = post_pinned(webhook.url, payload_bytes, headers, verify=webhook.ssl_verify, timeout=30)
+        if 300 <= status_code < 400:
+            raise DestinationRefused(f'webhook answered with a redirect ({status_code}); redirects are not followed')
+        if status_code >= 400:
+            raise DestinationRefused(f'webhook answered {status_code}')
 
         webhook.last_status = 'success'
         webhook.last_sent_at = now()
         webhook.last_error = ''
         webhook.save(update_fields=['last_status', 'last_sent_at', 'last_error'])
 
-        logger.info("Outbound webhook %s sent to %s (status %d)", webhook.pk, webhook.url, response.status_code)
+        logger.info("Outbound webhook %s sent to %s (status %d)", webhook.pk, webhook.url, status_code)
 
     except Exception as e:
         webhook.last_status = 'failed'

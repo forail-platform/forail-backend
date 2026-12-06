@@ -24,20 +24,31 @@ from django.conf import settings
 RESERVED_HEADERS = {'host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'x-forail-signature'}
 
 
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network('100.64.0.0/10')
+
+
 class DestinationRefused(ValueError):
     pass
 
 
 def _check_address(addr):
     ip = ipaddress.ip_address(addr)
+    if getattr(ip, 'ipv4_mapped', None):
+        ip = ip.ipv4_mapped
     if ip.is_link_local or ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
         raise DestinationRefused(f'{addr} is not an allowed webhook destination')
-    if ip.is_private and getattr(settings, 'OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS', False):
+    # 100.64.0.0/10 (carrier-grade NAT) is neither public nor is_private.
+    internal = ip.is_private or (ip.version == 4 and ip in _SHARED_ADDRESS_SPACE)
+    if internal and getattr(settings, 'OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS', False):
         raise DestinationRefused(f'{addr} is on a private network, which this platform does not send webhooks to')
 
 
 def check_url(url, resolve=True):
-    """Raise DestinationRefused unless ``url`` is an allowed destination."""
+    """Raise DestinationRefused unless ``url`` is an allowed destination.
+
+    Returns the address to connect to -- the one that was checked -- or
+    None when ``resolve`` is False and the host is a name.
+    """
     parts = urlsplit(url)
     if parts.scheme not in ('http', 'https') or not parts.hostname:
         raise DestinationRefused('webhook URL must be http:// or https:// with a host')
@@ -46,18 +57,58 @@ def check_url(url, resolve=True):
         raise DestinationRefused(f'{host} is not an allowed webhook destination')
     try:
         _check_address(host)
-        return
+        return host
     except ValueError as e:
         if isinstance(e, DestinationRefused):
             raise
     if not resolve:
-        return
+        return None
     try:
         infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == 'https' else 80), proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise DestinationRefused(f'cannot resolve {host}: {e}')
     for info in infos:
         _check_address(info[4][0])
+    return infos[0][4][0]
+
+
+def post_pinned(url, body, headers, verify=True, timeout=30):
+    """POST ``body`` to ``url``, connecting to the address check_url approved.
+
+    Checking a name and then letting the HTTP client resolve it again is
+    a DNS-rebinding hole: a name with a zero TTL can answer a public
+    address to the check and 169.254.169.254 to the request. So the
+    connection goes to the checked IP, with the original name kept for
+    the Host header, TLS SNI and certificate verification. Environment
+    proxies are not used (they would bypass the check), redirects are not
+    followed, and the body of the answer is not read. Returns the status.
+    """
+    import certifi
+    import urllib3
+
+    parts = urlsplit(url)
+    address = check_url(url)
+    port = parts.port or (443 if parts.scheme == 'https' else 80)
+    target = parts.path or '/'
+    if parts.query:
+        target += '?' + parts.query
+    host_header = parts.hostname if parts.port is None else f'{parts.hostname}:{parts.port}'
+    if parts.scheme == 'https':
+        pool = urllib3.HTTPSConnectionPool(
+            address, port=port, server_hostname=parts.hostname, assert_hostname=parts.hostname if verify else False,
+            cert_reqs='CERT_REQUIRED' if verify else 'CERT_NONE', ca_certs=certifi.where() if verify else None,
+            timeout=timeout, retries=False,
+        )
+    else:
+        pool = urllib3.HTTPConnectionPool(address, port=port, timeout=timeout, retries=False)
+    try:
+        response = pool.urlopen('POST', target, body=body, headers=dict(headers, Host=host_header), redirect=False, preload_content=False)
+        try:
+            return response.status
+        finally:
+            response.release_conn()
+    finally:
+        pool.close()
 
 
 def check_headers(headers):
