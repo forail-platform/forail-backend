@@ -165,3 +165,24 @@ def test_github_unknown_algorithm_is_not_treated_as_sha1(organization):
     assert _github(rule, body, HTTP_X_HUB_SIGNATURE='md5=' + sha1_sig).status_code == 403
     # Legacy sha1= is accepted only when no SHA-256 signature was sent.
     assert _github(rule, body, HTTP_X_HUB_SIGNATURE='sha1=' + sha1_sig).status_code == 202
+
+
+def test_a_lost_dispatch_does_not_swallow_redeliveries_for_ever(organization, no_dispatch):
+    from datetime import timedelta
+
+    from django.utils.timezone import now
+
+    rule = _rule(organization)
+    _signed(rule, {'event_id': 'x'}, HTTP_X_REQUEST_ID='x')
+    # The dispatcher never ran it: still 'received', an hour later.
+    EventLog.objects.filter(event_rule=rule).update(created=now() - timedelta(hours=1))
+    r = _signed(rule, {'event_id': 'x'}, HTTP_X_REQUEST_ID='x')
+    assert r.data == {'message': 'Event received and queued for processing.'}
+    assert no_dispatch.call_count == 2
+
+
+def test_long_guids_are_deduplicated_too(organization, no_dispatch):
+    rule = _rule(organization)
+    _signed(rule, {}, HTTP_X_REQUEST_ID='g' * 400)
+    assert _signed(rule, {}, HTTP_X_REQUEST_ID='g' * 400).data == {'message': 'Event previously received.'}
+    assert no_dispatch.call_count == 1

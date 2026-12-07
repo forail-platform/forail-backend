@@ -67,7 +67,7 @@ def _rule_filtered_qs(qs, user):
 
 def _pk(data, name):
     value = data.get(name)
-    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdigit():
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdecimal():
         raise ValidationError({name: 'Expected a snapshot id.'})
     return int(value)
 

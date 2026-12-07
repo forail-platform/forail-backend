@@ -2,9 +2,12 @@
 
 import ipaddress
 import logging
+from datetime import timedelta
 from hashlib import sha1
 
 from django.conf import settings
+from django.db.models import Q
+from django.utils.timezone import now
 
 from django.utils.encoding import force_bytes
 from django.views.decorators.csrf import csrf_exempt
@@ -293,6 +296,8 @@ class OutboundWebhookTest(APIView):
 # ---------------------------------------------------------------------------
 
 MAX_WEBHOOK_BYTES = 1_048_576
+# How long a queued, not yet evaluated copy of an event blocks redeliveries.
+RECEIVED_DEDUP_SECONDS = 600
 MAX_HEADER_CHARS = 256
 SIGNATURE_HEADERS = (
     'HTTP_X_HUB_SIGNATURE', 'HTTP_X_HUB_SIGNATURE_256',
@@ -395,12 +400,19 @@ class EDAWebhookReceiver(APIView):
         event_type = self._extract_event_type(request, rule.source_type)
         event_guid = self._extract_event_guid(request, rule.source_type, body)
 
-        # Deduplication check. 'received' counts too: a redelivery that
-        # arrives while the first copy is still queued used to fire twice.
+        # Compared as it will be stored: a GUID longer than the column used
+        # never matched its own truncated copy.
+        event_type = event_type[:128]
+        event_guid = event_guid[:256]
+
+        # Deduplication. 'received' counts too -- a redelivery that arrives
+        # while the first copy is still queued used to fire twice -- but
+        # only while it is fresh: if the dispatch was lost, the copy stays
+        # 'received' for good and would have swallowed every redelivery.
         if event_guid and EventLog.objects.filter(
+            Q(status__in=['matched', 'action_fired']) | Q(status='received', created__gte=now() - timedelta(seconds=RECEIVED_DEDUP_SECONDS)),
             event_rule=rule,
             event_guid=event_guid,
-            status__in=['received', 'matched', 'action_fired'],
         ).exists():
             return Response(
                 {'message': 'Event previously received.'},
@@ -411,8 +423,8 @@ class EDAWebhookReceiver(APIView):
         event_log = EventLog.objects.create(
             event_rule=rule,
             source_ip=source_ip,
-            event_type=event_type[:128],
-            event_guid=event_guid[:256],
+            event_type=event_type,
+            event_guid=event_guid,
             payload=request.data,
             headers=relevant_headers,
             status='received',

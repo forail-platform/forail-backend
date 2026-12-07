@@ -98,7 +98,7 @@ class EventRuleSerializer(serializers.ModelSerializer):
             target = action.get('target_id')
             if not target:
                 raise serializers.ValidationError(f"Action {i} missing 'target_id'.")
-            if isinstance(target, bool) or not str(target).isdigit():
+            if isinstance(target, bool) or not str(target).isdecimal():
                 raise serializers.ValidationError(f"Action {i} has a 'target_id' that is not an id.")
             if 'extra_vars' in action and not isinstance(action['extra_vars'], dict):
                 raise serializers.ValidationError(f"Action {i} 'extra_vars' must be an object.")

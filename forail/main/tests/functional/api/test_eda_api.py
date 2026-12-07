@@ -94,3 +94,8 @@ def test_action_extra_vars_must_be_an_object(post, organization, admin):
     payload = {'name': 'r', 'organization': organization.pk, 'webhook_path': 'r', 'source_type': 'webhook_generic',
                'actions': [{'action_type': 'launch_job_template', 'target_id': jt.pk, 'extra_vars': 'a=b'}]}
     post('/api/v2/event_rules/', payload, admin, expect=400)
+
+
+def test_unicode_digits_are_not_ids(get, admin):
+    # '²'.isdigit() is True and int('²') raises: a 500 that the first fix missed.
+    get('/api/v2/fact_snapshots/?host=%C2%B2', user=admin, expect=400)

@@ -32,6 +32,6 @@ def id_param(params, name):
     list view answered ``?host=abc`` with a 500.
     """
     raw = str(params.get(name, '')).strip()
-    if not raw.isdigit():
+    if not raw.isdecimal():
         raise ValidationError({name: 'Expected a numeric id.'})
     return int(raw)
