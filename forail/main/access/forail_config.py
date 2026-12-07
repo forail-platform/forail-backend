@@ -122,9 +122,13 @@ class DriftAlertRuleAccess(OrganizationConfigAccess):
         if not self.check_related('inventory', Inventory, data, obj=obj, role_field='read_role'):
             return False
         nt = get_object_from_data('notification_template', NotificationTemplate, data or {}, obj=obj) if data and 'notification_template' in data else None
-        if nt is not None and not (self.user.is_superuser or self.user in nt.organization.notification_admin_role):
-            return False
-        return True
+        if nt is None or (obj is not None and nt == obj.notification_template):
+            # Unchanged: a PUT that sends the rule back as it is -- say with
+            # a notifier a superuser attached -- is not a new choice.
+            return True
+        if self.user.is_superuser:
+            return True
+        return nt.organization is not None and self.user in nt.organization.notification_admin_role
 
 
 class PolicyAccess(OrganizationConfigAccess):

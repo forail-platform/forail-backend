@@ -152,6 +152,10 @@ class FakeRole:
     def __init__(self, members=()):
         self._members = list(members)
 
+    def __contains__(self, user):
+        # `user in role`, as the real ImplicitRoleField answers it.
+        return any(getattr(m, 'pk', None) == getattr(user, 'pk', object()) for m in self._members)
+
     @property
     def members(self):
         outer = self

@@ -302,3 +302,4 @@ def test_workflow_node_survey_passwords_are_protected(post, get, organization, r
     assert stored['db']['db_password'].startswith('$encrypted$') and 'hunter2' not in str(stored)
     assert ServiceRequest.objects.get(pk=data['id']).decrypted_node_survey_data()['db']['db_password'] == 'hunter2'
     assert node.pk
+

@@ -248,7 +248,9 @@ class ServiceRequest(CreatedModifiedModel):
         if user.is_superuser or self.requested_by_id == user.pk:
             return True
         org = self.catalog_item.organization
-        return org is not None and org.admin_role.members.filter(pk=user.pk).exists()
+        # `in admin_role`, not admin_role.members: an admin through a team
+        # has no row of their own there.
+        return org is not None and user in org.admin_role
 
     def can_user_approve(self, user):
         if not user or not user.is_authenticated:
@@ -257,11 +259,14 @@ class ServiceRequest(CreatedModifiedModel):
             return True
         team = self.catalog_item.approver_team
         if team is not None:
+            # The named team's own members: `in team.member_role` would also
+            # match every org admin, through the team's implicit parents,
+            # and the item named a team precisely to narrow that.
             return team.member_role.members.filter(pk=user.pk).exists()
         org = self.catalog_item.organization
         if org is None:
             return False
-        return org.admin_role.members.filter(pk=user.pk).exists()
+        return user in org.admin_role
 
     def _check_decider(self, user, verb):
         if not self.can_user_approve(user):

@@ -371,3 +371,21 @@ def test_rule_can_send_through_its_own_notifier(post, organization, org_admin):
         notification_configuration={'url': 'https://hooks.example/us', 'username': '', 'password': '', 'headers': {}},
     )
     post('/api/v2/drift_alert_rules/', {'name': 'ok', 'organization': organization.pk, 'notification_template': nt.pk}, org_admin, expect=201)
+
+
+def test_resaving_a_rule_with_its_notifier_unchanged(put, get, organization, org_admin, admin, foreign_notification_template):
+    # A superuser attached another organization's notifier. The org admin
+    # editing the rule sends it back unchanged; that is not a new choice.
+    rule = DriftAlertRule.objects.create(name='kept', organization=organization, notification_template=foreign_notification_template)
+    data = get('/api/v2/drift_alert_rules/%s/' % rule.pk, user=org_admin, expect=200).data
+    payload = {k: data[k] for k in ('name', 'organization', 'notification_template', 'severity_min', 'categories')}
+    payload['description'] = 'edited'
+    put('/api/v2/drift_alert_rules/%s/' % rule.pk, payload, org_admin, expect=200)
+
+
+def test_notifier_without_an_organization_is_a_403_not_a_500(post, organization, org_admin):
+    from forail.main.models import NotificationTemplate
+
+    nt = NotificationTemplate.objects.create(name='orphan', organization=None, notification_type='webhook',
+                                             notification_configuration={'url': 'https://h.example/', 'username': '', 'password': '', 'headers': {}})
+    post('/api/v2/drift_alert_rules/', {'name': 'x', 'organization': organization.pk, 'notification_template': nt.pk}, org_admin, expect=403)
