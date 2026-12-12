@@ -2,12 +2,14 @@
 
 import logging
 
-from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.exceptions import PermissionDenied as DjangoPermissionDenied, ValidationError as DjangoValidationError
 
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from forail.api.query_params import id_param
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -61,7 +63,7 @@ class ServiceCatalogItemList(ListCreateAPIView):
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         return qs
 
 
@@ -135,9 +137,7 @@ class ServiceCatalogItemRequestsList(ListAPIView):
         qs = ServiceRequest.objects.filter(catalog_item_id=item_pk).select_related(
             'catalog_item', 'requested_by', 'approved_by', 'unified_job',
         )
-        if not (self.request.user.is_superuser or getattr(self.request.user, 'is_system_auditor', False)):
-            qs = qs.filter(catalog_item__organization__in=self.request.user.organizations.all())
-        return qs
+        return ServiceRequest.visible_to(self.request.user, qs)
 
 
 class ServiceCatalogItemSubmit(APIView):
@@ -156,13 +156,18 @@ class ServiceCatalogItemSubmit(APIView):
         ser.is_valid(raise_exception=True)
         data = ser.validated_data
 
-        sr = ServiceRequest.objects.create(
+        sr = ServiceRequest(
             catalog_item=item,
             requested_by=request.user,
             extra_vars=data.get('extra_vars') or {},
             node_survey_data=data.get('node_survey_data') or {},
             justification=data.get('justification') or '',
         )
+        try:
+            sr.encrypt_survey_passwords()
+        except DjangoValidationError as e:
+            return Response({'detail': ' '.join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        sr.save()
         try:
             sr.submit()
         except DjangoValidationError as e:
@@ -173,6 +178,8 @@ class ServiceCatalogItemSubmit(APIView):
 
 
 class ServiceRequestList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('mine',)
     model = ServiceRequest
     permission_classes = [IsAuthenticated]
     ordering = ('-created',)
@@ -189,14 +196,13 @@ class ServiceRequestList(ListAPIView):
 
         if params.get('mine') in ('1', 'true', 'True'):
             qs = qs.filter(requested_by=user)
-        elif not (user.is_superuser or getattr(user, 'is_system_auditor', False)):
-            user_org_ids = user.organizations.values_list('id', flat=True)
-            qs = qs.filter(catalog_item__organization_id__in=user_org_ids)
+        else:
+            qs = ServiceRequest.visible_to(user, qs)
 
         if params.get('status'):
             qs = qs.filter(status=params['status'])
         if params.get('catalog_item'):
-            qs = qs.filter(catalog_item_id=params['catalog_item'])
+            qs = qs.filter(catalog_item_id=id_param(params, 'catalog_item'))
         return qs
 
 
@@ -210,15 +216,9 @@ class ServiceRequestDetail(APIView):
             ).get(pk=pk)
         except ServiceRequest.DoesNotExist:
             return None
-        user = request.user
-        if user.is_superuser or getattr(user, 'is_system_auditor', False):
-            return sr
-        if sr.requested_by_id == user.id:
-            return sr
-        org = sr.catalog_item.organization
-        if org and user.organizations.filter(pk=org.pk).exists():
-            return sr
-        return None
+        if not ServiceRequest.visible_to(request.user).filter(pk=sr.pk).exists():
+            return None
+        return sr
 
     def get(self, request, *args, **kwargs):
         sr = self._get_obj(request, self.kwargs['pk'])
@@ -230,6 +230,8 @@ class ServiceRequestDetail(APIView):
         sr = self._get_obj(request, self.kwargs['pk'])
         if sr is None:
             return Response(status=status.HTTP_404_NOT_FOUND)
+        if not sr.can_user_manage(request.user):
+            raise PermissionDenied
         if sr.status not in ('pending_approval', 'rejected'):
             return Response({'detail': 'Cannot delete a running or completed request.'}, status=400)
         sr.delete()
@@ -241,11 +243,13 @@ class ServiceRequestApprove(APIView):
 
     def post(self, request, *args, **kwargs):
         try:
-            sr = ServiceRequest.objects.select_related('catalog_item').get(pk=self.kwargs['pk'])
+            sr = ServiceRequest.visible_to(request.user).select_related('catalog_item').get(pk=self.kwargs['pk'])
         except ServiceRequest.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
         try:
             sr.approve(request.user)
+        except DjangoPermissionDenied as e:
+            raise PermissionDenied(str(e))
         except DjangoValidationError as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ServiceRequestSerializer(sr, context={'request': request}).data)
@@ -256,13 +260,15 @@ class ServiceRequestReject(APIView):
 
     def post(self, request, *args, **kwargs):
         try:
-            sr = ServiceRequest.objects.select_related('catalog_item').get(pk=self.kwargs['pk'])
+            sr = ServiceRequest.visible_to(request.user).select_related('catalog_item').get(pk=self.kwargs['pk'])
         except ServiceRequest.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
         ser = ServiceRequestRejectSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         try:
             sr.reject(request.user, reason=ser.validated_data.get('reason') or '')
+        except DjangoPermissionDenied as e:
+            raise PermissionDenied(str(e))
         except DjangoValidationError as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ServiceRequestSerializer(sr, context={'request': request}).data)

@@ -3,9 +3,11 @@
 import logging
 
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated, IsAdminUser, AllowAny
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from forail.api.permissions import IsSystemAdminOrAuditor
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import (
     ListAPIView,
     ListCreateAPIView,
@@ -27,11 +29,16 @@ from forail.main.tenancy.branding import get_branding_for_host
 logger = logging.getLogger('forail.api.views.tenancy')
 
 
+# Tenancy is platform-level: superusers manage it and system auditors read it.
+# It used DRF's IsAdminUser, which checks is_staff -- never set on a superuser
+# created through the API, and meaningless anywhere else in the platform.
+
+
 class TenantList(ListCreateAPIView):
     """GET /api/v2/tenants/ — list tenant orgs; POST — provision new tenant."""
 
     model = Organization
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsSystemAdminOrAuditor]
     ordering = ('name',)
 
     def get_serializer_class(self):
@@ -56,10 +63,14 @@ class TenantList(ListCreateAPIView):
 
 class TenantDetail(RetrieveUpdateDestroyAPIView):
     """GET/PATCH/DELETE /api/v2/tenants/{pk}/."""
+    # ?confirm=true is read by destroy(); the generic field filter answered
+    # it with "Organization has no field named 'confirm'", so deleting a
+    # tenant from the UI always failed with a 400.
+    rest_filters_reserved_names = ('confirm',)
 
     model = Organization
     serializer_class = TenantSerializer
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsSystemAdminOrAuditor]
 
     def get_queryset(self):
         return Organization.objects.filter(is_tenant_root=True).select_related('tenant_usage')
@@ -90,7 +101,7 @@ class TenantDetail(RetrieveUpdateDestroyAPIView):
 
 
 class TenantRecalculate(APIView):
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsSystemAdminOrAuditor]
 
     def post(self, request, *args, **kwargs):
         try:
@@ -103,46 +114,52 @@ class TenantRecalculate(APIView):
 
 
 class TenantQuotaEventList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
     model = TenantQuotaEvent
     serializer_class = TenantQuotaEventSerializer
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsSystemAdminOrAuditor]
     ordering = ('-created',)
 
     def get_queryset(self):
         qs = TenantQuotaEvent.objects.all()
         p = self.request.query_params
         if p.get('organization'):
-            qs = qs.filter(organization_id=p['organization'])
+            qs = qs.filter(organization_id=id_param(p, 'organization'))
         if p.get('quota_kind'):
             qs = qs.filter(quota_kind=p['quota_kind'])
         if p.get('decision'):
             qs = qs.filter(decision=p['decision'])
-        if p.get('since'):
-            qs = qs.filter(created__gte=p['since'])
+        since = date_param(p, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 
 class TenantIsolationEventList(ListAPIView):
     """GET /api/v2/tenant_isolation_events/ — filterable isolation audit log."""
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
 
     model = TenantIsolationEvent
     serializer_class = TenantIsolationEventSerializer
-    permission_classes = [IsAuthenticated, IsAdminUser]
+    permission_classes = [IsSystemAdminOrAuditor]
     ordering = ('-created',)
 
     def get_queryset(self):
         qs = TenantIsolationEvent.objects.all()
         p = self.request.query_params
         if p.get('user'):
-            qs = qs.filter(user_id=p['user'])
+            qs = qs.filter(user_id=id_param(p, 'user'))
         if p.get('user_organization'):
-            qs = qs.filter(user_organization_id=p['user_organization'])
+            qs = qs.filter(user_organization_id=id_param(p, 'user_organization'))
         if p.get('accessed_organization'):
-            qs = qs.filter(accessed_organization_id=p['accessed_organization'])
+            qs = qs.filter(accessed_organization_id=id_param(p, 'accessed_organization'))
         if p.get('blocked'):
             qs = qs.filter(blocked=p['blocked'].lower() in ('1', 'true', 'yes'))
-        if p.get('since'):
-            qs = qs.filter(created__gte=p['since'])
+        since = date_param(p, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 

@@ -1,10 +1,15 @@
 """EDA (Event-Driven Automation) API views."""
 
+import ipaddress
 import logging
+from datetime import timedelta
 from hashlib import sha1
 
+from django.conf import settings
+from django.db.models import Q
+from django.utils.timezone import now
+
 from django.utils.encoding import force_bytes
-from django.utils.translation import gettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework import status
@@ -12,6 +17,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
 from forail.api.serializers.eda import (
     EventRuleSerializer,
@@ -20,6 +26,7 @@ from forail.api.serializers.eda import (
     EventLogListSerializer,
     OutboundWebhookSerializer,
 )
+from forail.main.models import Organization
 from forail.main.models.eda import EventRule, EventLog, OutboundWebhook
 
 logger = logging.getLogger('forail.api.views.eda')
@@ -43,7 +50,7 @@ class EventRuleList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('source_type'):
             qs = qs.filter(source_type=params['source_type'])
         if params.get('enabled') is not None:
@@ -66,17 +73,18 @@ class EventRuleDetail(RetrieveUpdateDestroyAPIView):
 class EventRuleWebhookKey(APIView):
     """Get or rotate the webhook key for an EventRule."""
     permission_classes = [IsAuthenticated]
+    key_model = EventRule
 
     def get_object(self):
         pk = self.kwargs['pk']
         try:
-            obj = EventRule.objects.get(pk=pk)
-        except EventRule.DoesNotExist:
+            obj = self.key_model.objects.get(pk=pk)
+        except self.key_model.DoesNotExist:
             raise PermissionDenied
         # The key authenticates inbound webhooks: reading it is as good as
         # being able to fire the rule. Admins only -- not every member, and
         # not a system auditor.
-        if not self.request.user.can_access(EventRule, 'change', obj, None):
+        if not self.request.user.can_access(self.key_model, 'change', obj, None):
             raise PermissionDenied
         return obj
 
@@ -175,21 +183,30 @@ class EventLogList(ListAPIView):
 
         params = self.request.query_params
         if params.get('event_rule'):
-            qs = qs.filter(event_rule_id=params['event_rule'])
+            qs = qs.filter(event_rule_id=id_param(params, 'event_rule'))
         if params.get('status'):
             qs = qs.filter(status=params['status'])
         if params.get('source_type'):
             qs = qs.filter(source_type=params['source_type'])
-        if params.get('created__gte'):
-            qs = qs.filter(created__gte=params['created__gte'])
-        if params.get('created__lte'):
-            qs = qs.filter(created__lte=params['created__lte'])
+        created_from = date_param(params, 'created__gte')
+        if created_from:
+            qs = qs.filter(created__gte=created_from)
+        created_to = date_param(params, 'created__lte')
+        if created_to:
+            qs = qs.filter(created__lte=created_to)
         if params.get('search'):
             qs = qs.filter(event_rule_name__icontains=params['search'])
         return qs
 
 
 class EventLogDetail(RetrieveAPIView):
+    """One event with its payload and headers.
+
+    The payload is whatever the sender posted -- a GitHub push, an alert
+    with its labels and annotations -- so the detail is for the people who
+    oversee the organization: its admins and auditors. Members still see
+    the list, which carries no payload.
+    """
     model = EventLog
     serializer_class = EventLogSerializer
     permission_classes = [IsAuthenticated]
@@ -198,8 +215,7 @@ class EventLogDetail(RetrieveAPIView):
         qs = EventLog.objects.all()
         user = self.request.user
         if not (user.is_superuser or getattr(user, 'is_system_auditor', False)):
-            user_org_ids = user.organizations.values_list('id', flat=True)
-            qs = qs.filter(organization_id__in=user_org_ids)
+            qs = qs.filter(organization_id__in=Organization.accessible_pk_qs(user, 'auditor_role'))
         return qs
 
 
@@ -217,7 +233,7 @@ class OutboundWebhookList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         return qs
@@ -228,6 +244,18 @@ class OutboundWebhookDetail(RetrieveUpdateDestroyAPIView):
     # No get_queryset: the full set, so an object outside the user's
     # organizations is a 403 from the access check, as in the AWX views.
     serializer_class = OutboundWebhookSerializer
+
+class OutboundWebhookKey(EventRuleWebhookKey):
+    """Get or rotate the key an outbound webhook signs its payloads with.
+
+    Every send carries X-Forail-Signature: sha256=HMAC(key, body), and the
+    key was generated on save -- but no endpoint returned it, so no
+    receiver could check a signature and the signing protected nothing.
+    Same rules as an event rule's key: the organization's admins only.
+    """
+
+    key_model = OutboundWebhook
+
 
 class OutboundWebhookTest(APIView):
     """Send a test payload to the outbound webhook URL."""
@@ -267,6 +295,40 @@ class OutboundWebhookTest(APIView):
 # Public webhook receiver (no auth required)
 # ---------------------------------------------------------------------------
 
+MAX_WEBHOOK_BYTES = 1_048_576
+# How long a queued, not yet evaluated copy of an event blocks redeliveries.
+RECEIVED_DEDUP_SECONDS = 600
+MAX_HEADER_CHARS = 256
+SIGNATURE_HEADERS = (
+    'HTTP_X_HUB_SIGNATURE', 'HTTP_X_HUB_SIGNATURE_256',
+    'HTTP_X_GITLAB_TOKEN', 'HTTP_X_GITLAB_EVENT',
+    'HTTP_X_GITHUB_EVENT', 'HTTP_X_GITHUB_DELIVERY',
+    'HTTP_X_FORAIL_SIGNATURE', 'CONTENT_TYPE',
+    'HTTP_X_REQUEST_ID',
+)
+SECRET_HEADERS = {'X-Gitlab-Token'}
+
+
+def _header_name(meta_key):
+    return meta_key.replace('HTTP_', '').replace('_', '-').title()
+
+
+def _source_ip(request):
+    """The caller's address, by the platform's REMOTE_HOST_HEADERS, if it is one.
+
+    The receiver used to trust the first X-Forwarded-For entry, which the
+    caller writes: any string, so a recorded IP meant nothing -- and one
+    that was not an address made the insert fail with a 500.
+    """
+    for key in getattr(settings, 'REMOTE_HOST_HEADERS', ['REMOTE_ADDR']):
+        for candidate in str(request.META.get(key, '')).split(','):
+            candidate = candidate.strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+    return None
+
 class EDAWebhookReceiver(APIView):
     """
     Public endpoint that receives inbound webhooks and dispatches them
@@ -292,62 +354,69 @@ class EDAWebhookReceiver(APIView):
         except EventRule.DoesNotExist:
             raise PermissionDenied
 
-        # Extract useful headers
-        relevant_headers = {}
-        for key in ('HTTP_X_HUB_SIGNATURE', 'HTTP_X_HUB_SIGNATURE_256',
-                     'HTTP_X_GITLAB_TOKEN', 'HTTP_X_GITLAB_EVENT',
-                     'HTTP_X_GITHUB_EVENT', 'HTTP_X_GITHUB_DELIVERY',
-                     'HTTP_X_FORAIL_SIGNATURE', 'CONTENT_TYPE',
-                     'HTTP_X_REQUEST_ID', 'HTTP_X_FORWARDED_FOR'):
-            if key in request.META:
-                # Convert Django META keys to standard header format
-                header_name = key.replace('HTTP_', '').replace('_', '-').title()
-                relevant_headers[header_name] = request.META[key]
-
-        # Get source IP
-        source_ip = (
-            request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
-            or request.META.get('REMOTE_ADDR')
-        )
-
-        # Ensure body is read
+        # Size first: everything below, including the failure log, would
+        # otherwise read and store whatever an anonymous caller sends.
         body = request.body
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return Response(
+                {'error': 'Payload too large (max 1MB).'},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+
+        headers_for_check = {}
+        for key in SIGNATURE_HEADERS:
+            if key in request.META:
+                headers_for_check[_header_name(key)] = request.META[key]
+        # What is kept on the event log: never the GitLab token, which is the
+        # rule's webhook key in plain text, and never an unbounded value.
+        relevant_headers = {
+            name: str(value)[:MAX_HEADER_CHARS] for name, value in headers_for_check.items() if name not in SECRET_HEADERS
+        }
+        source_ip = _source_ip(request)
 
         # Verify signature
         try:
-            rule.check_signature(body, relevant_headers)
+            rule.check_signature(body, headers_for_check)
         except ValueError as e:
-            # Log the failed attempt
+            # Record the attempt, not what the caller sent: anyone who knows
+            # the path can post here, and each failure used to store the
+            # whole body.
             EventLog.objects.create(
                 event_rule=rule,
                 source_ip=source_ip,
-                payload=request.data if hasattr(request, 'data') else {},
+                payload={},
                 headers=relevant_headers,
                 status='signature_failed',
-                error_detail=str(e),
+                error_detail=str(e)[:200],
             )
             raise PermissionDenied
+
+        # Every source this receiver understands sends a JSON object; a list
+        # or a string used to crash the field lookups below.
+        if not isinstance(request.data, dict):
+            return Response({'error': 'Payload must be a JSON object.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Extract event type and GUID based on source type
         event_type = self._extract_event_type(request, rule.source_type)
         event_guid = self._extract_event_guid(request, rule.source_type, body)
 
-        # Deduplication check
+        # Compared as it will be stored: a GUID longer than the column used
+        # never matched its own truncated copy.
+        event_type = event_type[:128]
+        event_guid = event_guid[:256]
+
+        # Deduplication. 'received' counts too -- a redelivery that arrives
+        # while the first copy is still queued used to fire twice -- but
+        # only while it is fresh: if the dispatch was lost, the copy stays
+        # 'received' for good and would have swallowed every redelivery.
         if event_guid and EventLog.objects.filter(
+            Q(status__in=['matched', 'action_fired']) | Q(status='received', created__gte=now() - timedelta(seconds=RECEIVED_DEDUP_SECONDS)),
             event_rule=rule,
             event_guid=event_guid,
-            status__in=['matched', 'action_fired'],
         ).exists():
             return Response(
                 {'message': 'Event previously received.'},
                 status=status.HTTP_202_ACCEPTED,
-            )
-
-        # Limit payload size (1MB)
-        if len(body) > 1_048_576:
-            return Response(
-                {'error': 'Payload too large (max 1MB).'},
-                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             )
 
         # Create event log
@@ -356,7 +425,7 @@ class EDAWebhookReceiver(APIView):
             source_ip=source_ip,
             event_type=event_type,
             event_guid=event_guid,
-            payload=request.data if hasattr(request, 'data') else {},
+            payload=request.data,
             headers=relevant_headers,
             status='received',
         )
@@ -376,13 +445,13 @@ class EDAWebhookReceiver(APIView):
         elif source_type == 'webhook_gitlab':
             return request.META.get('HTTP_X_GITLAB_EVENT', '')
         elif source_type == 'alertmanager':
-            return request.data.get('status', 'alert') if hasattr(request, 'data') else ''
+            return str(request.data.get('status', 'alert'))
         elif source_type == 'pagerduty':
             messages = request.data.get('messages', []) if hasattr(request, 'data') else []
-            if messages:
-                return messages[0].get('event', '')
+            if messages and isinstance(messages, list) and isinstance(messages[0], dict):
+                return str(messages[0].get('event', ''))
             return ''
-        return request.data.get('event_type', '') if hasattr(request, 'data') else ''
+        return str(request.data.get('event_type', ''))
 
     def _extract_event_guid(self, request, source_type, body):
         if source_type == 'webhook_github':
@@ -394,4 +463,4 @@ class EDAWebhookReceiver(APIView):
             return h.hexdigest()
         elif source_type in ('alertmanager', 'pagerduty', 'datadog', 'cloudwatch'):
             return request.META.get('HTTP_X_REQUEST_ID', '')
-        return request.META.get('HTTP_X_REQUEST_ID', '') or request.data.get('event_id', '') if hasattr(request, 'data') else ''
+        return request.META.get('HTTP_X_REQUEST_ID', '') or str(request.data.get('event_id', ''))

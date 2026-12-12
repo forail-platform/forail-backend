@@ -167,3 +167,18 @@ def is_replay(stored_count, presented_count):
     if stored_count == 0 and presented_count == 0:
         return False
     return presented_count <= stored_count
+
+
+def webauthn_required_for(user):
+    """Whether any organization ``user`` belongs to requires a security key of them.
+
+    Membership through a role counts (Organization.access_qs): an org admin
+    has no row of their own in member_role.
+    """
+    from forail.main.models.organization import Organization
+
+    if user is None or not user.is_authenticated:
+        return False
+    is_admin = user.is_superuser or user.admin_of_organizations.exists()
+    settings_ = Organization.access_qs(user, 'member').values_list('webauthn_required', flat=True)
+    return any(is_webauthn_required(s, is_admin) for s in settings_)

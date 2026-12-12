@@ -12,6 +12,7 @@ from forail.api.views.eda import (
     OutboundWebhookList,
     OutboundWebhookDetail,
     OutboundWebhookTest,
+    OutboundWebhookKey,
     EDAWebhookReceiver,
 )
 
@@ -33,6 +34,7 @@ outbound_webhook_urls = [
     re_path(r'^$', OutboundWebhookList.as_view(), name='outbound_webhook_list'),
     re_path(r'^(?P<pk>[0-9]+)/$', OutboundWebhookDetail.as_view(), name='outbound_webhook_detail'),
     re_path(r'^(?P<pk>[0-9]+)/test/$', OutboundWebhookTest.as_view(), name='outbound_webhook_test'),
+    re_path(r'^(?P<pk>[0-9]+)/webhook_key/$', OutboundWebhookKey.as_view(), name='outbound_webhook_webhook_key'),
 ]
 
 eda_webhook_urls = [

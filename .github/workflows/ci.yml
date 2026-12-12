@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Pull the dependency image
-        run: docker pull -q ghcr.io/forail-platform/forail-backend:2026.07.2-rc1
+        run: docker pull -q ghcr.io/forail-platform/forail-backend:2026.11.0
       - name: Run the functional tests
         run: tools/scripts/functional-tests-in-image.sh
 

@@ -19,8 +19,8 @@ author may not.
 from django.conf import settings
 from django.db.models import Q
 
-from forail.main.access.base import BaseAccess, check_superuser
-from forail.main.models import JobTemplate, NotificationTemplate, Organization, WorkflowJobTemplate
+from forail.main.access.base import BaseAccess, check_superuser, get_object_from_data
+from forail.main.models import Inventory, JobTemplate, NotificationTemplate, Organization, WorkflowJobTemplate
 from forail.main.models.drift import DriftAlertRule
 from forail.main.models.eda import EventRule, OutboundWebhook
 from forail.main.models.policy import Policy
@@ -92,8 +92,10 @@ class EventRuleAccess(OrganizationConfigAccess):
             target = self.ACTION_TARGETS.get(action.get('action_type'))
             if target is None or not action.get('target_id'):
                 continue
+            if isinstance(action['target_id'], bool) or not str(action['target_id']).isdecimal():
+                continue  # the serializer rejects it with a 400; filter(pk='abc') was a 500
             Model, method = target
-            instance = Model.objects.filter(pk=action['target_id']).first()
+            instance = Model.objects.filter(pk=int(action['target_id'])).first()
             if instance is None:
                 return False
             if method == 'start':
@@ -111,6 +113,22 @@ class OutboundWebhookAccess(OrganizationConfigAccess):
 
 class DriftAlertRuleAccess(OrganizationConfigAccess):
     model = DriftAlertRule
+
+    def can_use_targets(self, data, obj=None):
+        # The rule's inventory scopes what it watches, and its notification
+        # template is how it reports: a webhook URL or SMTP credentials that
+        # belong to whichever organization owns the template. Neither may
+        # point at something the author could not use themselves.
+        if not self.check_related('inventory', Inventory, data, obj=obj, role_field='read_role'):
+            return False
+        nt = get_object_from_data('notification_template', NotificationTemplate, data or {}, obj=obj) if data and 'notification_template' in data else None
+        if nt is None or (obj is not None and nt == obj.notification_template):
+            # Unchanged: a PUT that sends the rule back as it is -- say with
+            # a notifier a superuser attached -- is not a new choice.
+            return True
+        if self.user.is_superuser:
+            return True
+        return nt.organization is not None and self.user in nt.organization.notification_admin_role
 
 
 class PolicyAccess(OrganizationConfigAccess):

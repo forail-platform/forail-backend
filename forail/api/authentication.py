@@ -9,7 +9,7 @@ from django.conf import settings
 from django.utils.encoding import smart_str
 
 # Django REST Framework
-from rest_framework import authentication
+from rest_framework import authentication, exceptions
 
 # Django-OAuth-Toolkit
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication
@@ -22,6 +22,19 @@ class LoggedBasicAuthentication(authentication.BasicAuthentication):
         if not settings.AUTH_BASIC_ENABLED:
             return
         ret = super(LoggedBasicAuthentication, self).authenticate(request)
+        if ret and ret[0] is not None:
+            # A password alone is what an organization that requires a
+            # security key has ruled out. The MFA middleware only ever sees
+            # session logins -- Basic auth is resolved here, inside DRF -- so
+            # this was a way around it. Automation should use an OAuth2
+            # token, created from a session that completed the challenge.
+            from forail.main.models.webauthn import webauthn_required_for
+
+            if webauthn_required_for(ret[0]):
+                logger.warning('Basic authentication refused for %s: an organization requires a security key', ret[0].username)
+                raise exceptions.AuthenticationFailed(
+                    'Your organization requires a security key; Basic authentication is not accepted. Use an OAuth2 token.'
+                )
         if ret:
             username = ret[0].username if ret[0] else '<none>'
             logger.info(smart_str(u"User {} performed a {} to {} through the API".format(username, request.method, request.path)))

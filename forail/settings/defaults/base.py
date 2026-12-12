@@ -286,3 +286,8 @@ MIDDLEWARE = [
 CLUSTER_HOST_ID = socket.gethostname()
 
 UI_LEGACY_ENABLED = True
+
+# Outbound webhooks never go to link-local (cloud metadata), loopback or
+# multicast addresses. Set this to also refuse private networks (RFC 1918,
+# fc00::/7) when no receiver should live inside the deployment's network.
+OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS = False

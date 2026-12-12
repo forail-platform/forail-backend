@@ -9,13 +9,15 @@ running -> successful/failed/canceled).
 
 import logging
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import models
+from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from django.utils.timezone import now
 
 from forail.api.versioning import reverse
 from forail.main.models.base import CommonModelNameNotUnique, CreatedModifiedModel
+from forail.main.utils.encryption import decrypt_value, encrypt_value, get_encryption_key, is_encrypted
 
 logger = logging.getLogger('forail.main.models.service_catalog')
 
@@ -99,6 +101,29 @@ class ServiceCatalogItem(CommonModelNameNotUnique):
     @property
     def is_workflow(self):
         return self.workflow_job_template_id is not None
+
+    def survey_password_variables(self):
+        """Survey questions of type password on the underlying template."""
+        tpl = self.underlying_template
+        if tpl is None or not hasattr(tpl, 'survey_password_variables'):
+            return []
+        return tpl.survey_password_variables()
+
+    def node_survey_password_variables(self):
+        """{node key: [password variables]} for a workflow's node surveys.
+
+        A node is addressed by its identifier, or by its id when it has none
+        -- the keys launch_data hands the UI for node_survey_data.
+        """
+        if not self.is_workflow or self.workflow_job_template is None:
+            return {}
+        out = {}
+        for node in self.workflow_job_template.workflow_job_template_nodes.filter(survey_enabled=True):
+            names = [q.get('variable') for q in (node.survey_spec or {}).get('spec', []) if q.get('type') == 'password']
+            if names:
+                for key in {node.identifier, str(node.id)} - {None, ''}:
+                    out[key] = names
+        return out
 
     def get_absolute_url(self, request=None):
         return reverse('api:service_catalog_item_detail', kwargs={'pk': self.pk}, request=request)
@@ -192,6 +217,41 @@ class ServiceRequest(CreatedModifiedModel):
             self._launch()
         return self
 
+    # ------------------------------------------------------------------
+    # Who may see and act on a request
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def visible_to(cls, user, qs=None):
+        """Requests ``user`` may read: their own, those they approve, and their organization's if they oversee it.
+
+        A request holds the requester's answers. Until 2026-11 every member
+        of the item's organization could read every request in it.
+        """
+        qs = cls.objects.all() if qs is None else qs
+        if user.is_superuser or getattr(user, 'is_system_auditor', False):
+            return qs
+        from forail.main.models import Organization, Team
+
+        # An org auditor reads everything in the organization in AWX; an
+        # org admin administers it.
+        overseen = Organization.accessible_pk_qs(user, 'auditor_role')
+        teams = Team.objects.filter(member_role__members=user).values('pk')
+        return qs.filter(
+            Q(requested_by=user)
+            | Q(catalog_item__organization__in=overseen)
+            | Q(catalog_item__approver_team__in=teams)
+        )
+
+    def can_user_manage(self, user):
+        """Withdraw or delete: the requester, an org admin, or a superuser."""
+        if user.is_superuser or self.requested_by_id == user.pk:
+            return True
+        org = self.catalog_item.organization
+        # `in admin_role`, not admin_role.members: an admin through a team
+        # has no row of their own there.
+        return org is not None and user in org.admin_role
+
     def can_user_approve(self, user):
         if not user or not user.is_authenticated:
             return False
@@ -199,17 +259,27 @@ class ServiceRequest(CreatedModifiedModel):
             return True
         team = self.catalog_item.approver_team
         if team is not None:
+            # The named team's own members: `in team.member_role` would also
+            # match every org admin, through the team's implicit parents,
+            # and the item named a team precisely to narrow that.
             return team.member_role.members.filter(pk=user.pk).exists()
         org = self.catalog_item.organization
         if org is None:
             return False
-        return org.admin_role.members.filter(pk=user.pk).exists()
+        return user in org.admin_role
+
+    def _check_decider(self, user, verb):
+        if not self.can_user_approve(user):
+            raise PermissionDenied(_('User is not allowed to %s this request.') % verb)
+        # Four eyes: an approver who asks for something needs someone else
+        # to sign it off. A superuser could launch the template anyway.
+        if self.requested_by_id == user.pk and not user.is_superuser:
+            raise PermissionDenied(_('A request cannot be decided by the user who made it.'))
 
     def approve(self, user):
+        self._check_decider(user, 'approve')
         if self.status != 'pending_approval':
             raise ValidationError(_('Only pending requests can be approved.'))
-        if not self.can_user_approve(user):
-            raise ValidationError(_('User is not allowed to approve this request.'))
         self.approved_by = user
         self.approved_at = now()
         self.status = 'approved'
@@ -218,10 +288,9 @@ class ServiceRequest(CreatedModifiedModel):
         return self
 
     def reject(self, user, reason=''):
+        self._check_decider(user, 'reject')
         if self.status != 'pending_approval':
             raise ValidationError(_('Only pending requests can be rejected.'))
-        if not self.can_user_approve(user):
-            raise ValidationError(_('User is not allowed to reject this request.'))
         self.approved_by = user
         self.approved_at = now()
         self.rejection_reason = reason or ''
@@ -230,6 +299,63 @@ class ServiceRequest(CreatedModifiedModel):
             'approved_by', 'approved_at', 'rejection_reason', 'status', 'modified',
         ])
         return self
+
+    # ------------------------------------------------------------------
+    # Survey passwords
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _encrypt(values, names):
+        out = dict(values or {})
+        for var in names:
+            value = out.get(var)
+            if value in (None, ''):
+                continue
+            if is_encrypted(value):
+                # Only this model encrypts. A value that arrives encrypted is
+                # either garbage -- which made approve() crash with a 500 --
+                # or a ciphertext lifted from somewhere else to be decrypted
+                # into someone's job.
+                raise ValidationError(_('Survey answer %s cannot be submitted already encrypted.') % var)
+            out[var] = encrypt_value(str(value))
+        return out
+
+    @staticmethod
+    def _decrypt(values, names, key_holder):
+        out = dict(values or {})
+        for var in names:
+            if is_encrypted(out.get(var)):
+                key_holder.setdefault('key', get_encryption_key('value', pk=None))
+                out[var] = decrypt_value(key_holder['key'], out[var])
+        return out
+
+    def encrypt_survey_passwords(self):
+        """Encrypt survey password answers before the request is stored.
+
+        The request waits for an approver with the answers in it. They used
+        to sit in the database in plaintext, and the API returned them to
+        anyone who could read the request. Workflow node surveys included.
+        """
+        self.extra_vars = self._encrypt(self.extra_vars, self.catalog_item.survey_password_variables())
+        nodes = self.catalog_item.node_survey_password_variables()
+        if nodes and isinstance(self.node_survey_data, dict):
+            self.node_survey_data = {
+                node: self._encrypt(answers, nodes.get(str(node), [])) if isinstance(answers, dict) else answers
+                for node, answers in self.node_survey_data.items()
+            }
+
+    def decrypted_extra_vars(self):
+        return self._decrypt(self.extra_vars, self.catalog_item.survey_password_variables(), {})
+
+    def decrypted_node_survey_data(self):
+        nodes = self.catalog_item.node_survey_password_variables()
+        if not nodes or not isinstance(self.node_survey_data, dict):
+            return self.node_survey_data
+        holder = {}
+        return {
+            node: self._decrypt(answers, nodes.get(str(node), []), holder) if isinstance(answers, dict) else answers
+            for node, answers in self.node_survey_data.items()
+        }
 
     def _launch(self):
         """Launch the underlying JT/WFJT and link the resulting UnifiedJob."""
@@ -240,11 +366,11 @@ class ServiceRequest(CreatedModifiedModel):
             return None
 
         kwargs = {
-            'extra_vars': self.extra_vars or {},
+            'extra_vars': self.decrypted_extra_vars(),
             '_eager_fields': {'launch_type': 'manual', 'created_by': self.requested_by},
         }
         if self.catalog_item.is_workflow and self.node_survey_data:
-            kwargs['node_survey_data'] = self.node_survey_data
+            kwargs['node_survey_data'] = self.decrypted_node_survey_data()
 
         try:
             new_job = template.create_unified_job(**kwargs)

@@ -20,7 +20,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-IMAGE=${FORAIL_TEST_IMAGE:-ghcr.io/forail-platform/forail-backend:2026.07.2-rc1}
+IMAGE=${FORAIL_TEST_IMAGE:-ghcr.io/forail-platform/forail-backend:2026.11.0}
 KNOWN=${KNOWN_FAILURES:-$ROOT/.github/functional-known-failures.txt}
 
 if [ $# -eq 0 ]; then

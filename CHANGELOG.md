@@ -7,6 +7,72 @@ and the project adheres to CalVer (`YYYY.MM.PATCH`).
 
 ## [Unreleased]
 
+Every feature Forail adds on top of AWX now has functional tests through the
+real API (see docs/09-testing-guide.md). Writing them found the following.
+
+### Security
+- **A required security key was never enforced.** The WebAuthn MFA middleware
+  flagged the session and let every request through, and nothing in the UI
+  acted on the flag. It now answers 403 `{"mfa_required": true}` until the
+  assertion succeeds; completing it sticks; org admins are covered by the
+  "admins only" setting. HTTP Basic auth is refused for users who need a key
+  (it was a way around the middleware); passwordless sign-in requires user
+  verification (PIN or biometric).
+- **Drift facts, scan results, policy decisions, service requests and event
+  payloads were readable by every member of the organization.** Facts and
+  detections now follow inventory read access; scan results and policy
+  decisions follow the job; service requests are visible to the requester,
+  approvers and the organization's admins and auditors; event-log payloads to
+  admins and auditors.
+- **Survey passwords in service requests were stored in plaintext** and
+  returned by the API. Encrypted at rest, decrypted only at launch, shown as
+  `$encrypted$`.
+- Service requests: any member could delete another's request, a system
+  auditor anyone's, and an approver could approve their own (now four eyes).
+- **Tenancy checked `is_staff` instead of superuser**: API-created superusers
+  were locked out, `is_staff` alone could provision and delete tenants.
+- **Recommendations told every user whether `admin`/`admin` works**, and
+  listed every organization's project names. Superusers and system auditors
+  only.
+- Outbound webhooks could target link-local (cloud metadata), loopback and
+  other internal addresses, followed redirects, used environment proxies,
+  could be DNS-rebound between check and connect, and let custom headers set
+  `Host`; their header values were shown to every member and could be
+  redirected to a new host. Sends now connect to the checked address. See
+  `OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS`.
+- Event rule `extra_vars` bypassed the template's launch prompts and survey.
+- The public EDA receiver stored the GitLab token (the rule's key), trusted
+  `X-Forwarded-For`, and stored the full body of every failed signature.
+  GitHub signatures with an unknown prefix were checked as SHA-1.
+- Service request survey answers submitted already "encrypted" were trusted;
+  workflow node survey passwords were stored in plaintext.
+- A drift alert rule could send through another organization's notification
+  template or watch an inventory its author cannot read.
+- Drift CSV export: cells from managed hosts are neutralised as spreadsheet
+  formulas.
+
+### Fixed
+- Passwordless WebAuthn sign-in never worked: options crashed for users with a
+  key (webauthn 2.x descriptors), the login used a backend not in
+  `AUTHENTICATION_BACKENDS`, and challenges were global rather than per session.
+- `?mine=` (My requests), `?since=`, `?applies_to=` and tenant deletion's
+  `?confirm=` were rejected with 400 by the generic field filter before the
+  view read them.
+- A non-numeric id or date in any Forail list filter was a 500; now a 400.
+- Tenant PATCH skipped validation (a string quota was a 500); custom domains
+  were stored un-normalised and never matched; two tenants could share one.
+- The tenant-near-quota recommendation read a field that does not exist.
+- Two events at once could both get past an event rule's throttle; a
+  redelivery queued behind the first copy fired twice; a lost dispatch made
+  every redelivery of an event be ignored; long GUIDs were never deduplicated.
+- Outbound webhooks could not be saved from the UI (forail-frontend).
+- An org admin through a team could see a service request but not act on it;
+  re-saving a drift rule with an unchanged notifier was a 403.
+- An outbound webhook's signing key could not be retrieved, so no receiver
+  could verify a signature: `GET/POST /api/v2/outbound_webhooks/{id}/webhook_key/`.
+- Drift summary `?days=abc`, compare with a non-numeric id, and malformed EDA
+  receiver payloads returned 500.
+
 ## [2026.11.0] - 2026-11-20
 
 ### Security

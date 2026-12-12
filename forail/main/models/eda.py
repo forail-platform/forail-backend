@@ -6,6 +6,7 @@ for automated job/workflow launching and notification dispatch.
 """
 
 import logging
+from datetime import timedelta
 import secrets
 from hashlib import sha1, sha256
 
@@ -163,7 +164,15 @@ class EventRule(CommonModelNameNotUnique):
         if '=' not in header_sig:
             raise ValueError("Invalid signature format")
         hash_alg, signature = header_sig.split('=', 1)
-        digestmod = sha256 if hash_alg == 'sha256' else sha1
+        # GitHub sends sha256= in X-Hub-Signature-256 and, for old hooks,
+        # sha1= in X-Hub-Signature. Anything else used to fall through to
+        # SHA-1, so a caller could always pick the weaker digest.
+        if hash_alg == 'sha256':
+            digestmod = sha256
+        elif hash_alg == 'sha1' and not headers.get('X-Hub-Signature-256'):
+            digestmod = sha1
+        else:
+            raise ValueError("Unsupported signature algorithm")
         mac = hmac_mod.new(force_bytes(self.webhook_key), msg=force_bytes(body), digestmod=digestmod)
         if not hmac_mod.compare_digest(force_bytes(mac.hexdigest()), force_bytes(signature)):
             raise ValueError("Signature mismatch")
@@ -194,8 +203,24 @@ class EventRule(CommonModelNameNotUnique):
         elapsed = (now() - self.last_fired_at).total_seconds()
         return elapsed < self.throttle_seconds
 
+    def claim_firing(self):
+        """Take this rule's throttle window, or return False if someone else has.
+
+        is_throttled() reads last_fired_at from this instance, and two
+        events evaluated at once both saw the old value and both fired.
+        This is one conditional UPDATE: only one of them gets the row.
+        """
+        moment = now()
+        rows = EventRule.objects.filter(pk=self.pk)
+        if self.throttle_seconds > 0:
+            rows = rows.filter(models.Q(last_fired_at__isnull=True) | models.Q(last_fired_at__lte=moment - timedelta(seconds=self.throttle_seconds)))
+        claimed = rows.update(last_fired_at=moment) == 1
+        if claimed:
+            self.last_fired_at = moment
+        return claimed
+
     def record_firing(self):
-        self.last_fired_at = now()
+        self.last_fired_at = self.last_fired_at or now()
         self.fire_count = models.F('fire_count') + 1
         self.save(update_fields=['last_fired_at', 'fire_count'])
 

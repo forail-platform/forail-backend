@@ -9,6 +9,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param, id_param
+from forail.api.scoping import job_scoped
 from forail.api.generics import (
     ListCreateAPIView,
     RetrieveUpdateDestroyAPIView,
@@ -37,6 +39,8 @@ def _org_filtered(qs, user, org_field='organization_id'):
 
 
 class PolicyList(ListCreateAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('applies_to',)
     model = Policy
     ordering = ('name',)
 
@@ -57,7 +61,7 @@ class PolicyList(ListCreateAPIView):
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('applies_to'):
             qs = qs.filter(applies_to__contains=[params['applies_to']])
         return qs
@@ -116,6 +120,8 @@ class PolicyTest(APIView):
 
 
 class PolicyDecisionList(ListAPIView):
+    # Read by get_queryset, not model fields: keep the generic filter off them.
+    rest_filters_reserved_names = ('since',)
     model = PolicyDecision
     permission_classes = [IsAuthenticated]
     ordering = ('-created',)
@@ -125,16 +131,17 @@ class PolicyDecisionList(ListAPIView):
 
     def get_queryset(self):
         qs = PolicyDecision.objects.select_related('policy', 'unified_job', 'triggered_by').all()
-        qs = _org_filtered(qs, self.request.user)
+        qs = job_scoped(qs, self.request.user)
         params = self.request.query_params
         if params.get('decision'):
             qs = qs.filter(decision=params['decision'])
         if params.get('policy'):
-            qs = qs.filter(policy_id=params['policy'])
+            qs = qs.filter(policy_id=id_param(params, 'policy'))
         if params.get('unified_job'):
-            qs = qs.filter(unified_job_id=params['unified_job'])
-        if params.get('since'):
-            qs = qs.filter(created__gte=params['since'])
+            qs = qs.filter(unified_job_id=id_param(params, 'unified_job'))
+        since = date_param(params, 'since')
+        if since:
+            qs = qs.filter(created__gte=since)
         return qs
 
 
@@ -144,4 +151,4 @@ class PolicyDecisionDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered(PolicyDecision.objects.all(), self.request.user)
+        return job_scoped(PolicyDecision.objects.all(), self.request.user)

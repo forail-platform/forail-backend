@@ -5,15 +5,16 @@ import io
 import logging
 from datetime import timedelta
 
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.utils.timezone import now
 
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from forail.api.query_params import date_param, id_param
 from forail.api.generics import ListCreateAPIView, RetrieveUpdateDestroyAPIView, ListAPIView, RetrieveAPIView, APIView
 from forail.api.serializers.drift import (
     HostFactSnapshotSerializer,
@@ -25,17 +26,60 @@ from forail.api.serializers.drift import (
     DriftAlertSerializer,
     DriftAlertListSerializer,
 )
+from forail.main.models import Inventory
 from forail.main.models.drift import HostFactSnapshot, DriftDetection, DriftAlertRule, DriftAlert
 
 logger = logging.getLogger('forail.api.views.drift')
 
+# Ten years: a window the dashboard can ask for, and a bound on the query.
+MAX_SUMMARY_DAYS = 3650
 
-def _org_filtered_qs(qs, user, org_field='organization_id'):
-    """Apply organization-based access control."""
+
+def _inventory_filtered_qs(qs, user, host_field='host'):
+    """Limit host data to hosts whose inventory the user can read.
+
+    Snapshots and detections are Ansible facts about a host, and AWX shows
+    those to whoever can read the host's inventory -- not to everyone in the
+    organization. Until 2026-11 these views filtered by organization
+    membership, so a member with no role on an inventory read every fact
+    gathered from its hosts.
+    """
     if user.is_superuser or getattr(user, 'is_system_auditor', False):
         return qs
-    user_org_ids = user.organizations.values_list('id', flat=True)
-    return qs.filter(**{f'{org_field}__in': user_org_ids})
+    readable = Inventory.accessible_pk_qs(user, 'read_role')
+    return qs.filter(**{f'{host_field}__inventory__in': readable})
+
+
+def _alert_filtered_qs(qs, user):
+    """An alert about a host follows that host; a rule-level one, its organization."""
+    if user.is_superuser or getattr(user, 'is_system_auditor', False):
+        return qs
+    readable = Inventory.accessible_pk_qs(user, 'read_role')
+    orgs = user.organizations.values_list('id', flat=True)
+    return qs.filter(Q(host__inventory__in=readable) | Q(host__isnull=True, organization_id__in=orgs))
+
+
+def _rule_filtered_qs(qs, user):
+    if user.is_superuser or getattr(user, 'is_system_auditor', False):
+        return qs
+    return qs.filter(organization_id__in=user.organizations.values_list('id', flat=True))
+
+
+def _pk(data, name):
+    value = data.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdecimal():
+        raise ValidationError({name: 'Expected a snapshot id.'})
+    return int(value)
+
+
+_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _csv_cell(value):
+    """Neutralise spreadsheet formulas in text that came from a managed host."""
+    text = str(value)
+    return "'" + text if text.startswith(_FORMULA_PREFIXES) else text
+
 
 
 # ---------------------------------------------------------------------------
@@ -52,15 +96,15 @@ class HostFactSnapshotList(ListAPIView):
 
     def get_queryset(self):
         qs = HostFactSnapshot.objects.all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _inventory_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('job'):
-            qs = qs.filter(job_id=params['job'])
+            qs = qs.filter(job_id=id_param(params, 'job'))
         return qs
 
 
@@ -70,7 +114,7 @@ class HostFactSnapshotDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(HostFactSnapshot.objects.all(), self.request.user)
+        return _inventory_filtered_qs(HostFactSnapshot.objects.all(), self.request.user)
 
 
 # ---------------------------------------------------------------------------
@@ -87,13 +131,13 @@ class DriftDetectionList(ListAPIView):
 
     def get_queryset(self):
         qs = DriftDetection.objects.select_related('host').all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _inventory_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('category'):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):
@@ -104,10 +148,12 @@ class DriftDetectionList(ListAPIView):
                 qs = qs.filter(acknowledged=True)
             elif ack in ('false', '0'):
                 qs = qs.filter(acknowledged=False)
-        if params.get('detected_at__gte'):
-            qs = qs.filter(detected_at__gte=params['detected_at__gte'])
-        if params.get('detected_at__lte'):
-            qs = qs.filter(detected_at__lte=params['detected_at__lte'])
+        detected_from = date_param(params, 'detected_at__gte')
+        if detected_from:
+            qs = qs.filter(detected_at__gte=detected_from)
+        detected_to = date_param(params, 'detected_at__lte')
+        if detected_to:
+            qs = qs.filter(detected_at__lte=detected_to)
         if params.get('search'):
             qs = qs.filter(fact_path__icontains=params['search'])
         return qs
@@ -119,7 +165,7 @@ class DriftDetectionDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(
+        return _inventory_filtered_qs(
             DriftDetection.objects.select_related('host').all(),
             self.request.user,
         )
@@ -131,11 +177,16 @@ class DriftDetectionAcknowledge(APIView):
 
     def post(self, request, *args, **kwargs):
         pk = self.kwargs['pk']
-        qs = _org_filtered_qs(DriftDetection.objects.all(), request.user)
+        qs = _inventory_filtered_qs(DriftDetection.objects.all(), request.user)
         try:
             drift = qs.get(pk=pk)
         except DriftDetection.DoesNotExist:
             return Response(status=status.HTTP_404_NOT_FOUND)
+        # Acknowledging hides the drift from everyone else's "unacknowledged"
+        # view, so it takes the role that may act on the inventory -- the
+        # same one that runs its updates -- not just the one that reads it.
+        if not (request.user.is_superuser or request.user in drift.host.inventory.update_role):
+            raise PermissionDenied
 
         drift.acknowledged = True
         drift.acknowledged_by = request.user
@@ -163,7 +214,7 @@ class DriftAlertRuleList(ListCreateAPIView):
 
         params = self.request.query_params
         if params.get('organization'):
-            qs = qs.filter(organization_id=params['organization'])
+            qs = qs.filter(organization_id=id_param(params, 'organization'))
         if params.get('search'):
             qs = qs.filter(name__icontains=params['search'])
         if params.get('enabled') is not None:
@@ -189,7 +240,7 @@ class DriftAlertRuleToggle(APIView):
         pk = self.kwargs['pk']
         action = self.kwargs.get('action')
 
-        qs = _org_filtered_qs(DriftAlertRule.objects.all(), request.user)
+        qs = _rule_filtered_qs(DriftAlertRule.objects.all(), request.user)
         try:
             rule = qs.get(pk=pk)
         except DriftAlertRule.DoesNotExist:
@@ -217,13 +268,13 @@ class DriftAlertList(ListAPIView):
 
     def get_queryset(self):
         qs = DriftAlert.objects.all()
-        qs = _org_filtered_qs(qs, self.request.user)
+        qs = _alert_filtered_qs(qs, self.request.user)
 
         params = self.request.query_params
         if params.get('alert_rule'):
-            qs = qs.filter(alert_rule_id=params['alert_rule'])
+            qs = qs.filter(alert_rule_id=id_param(params, 'alert_rule'))
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('notification_status'):
             qs = qs.filter(notification_status=params['notification_status'])
         return qs
@@ -235,7 +286,7 @@ class DriftAlertDetail(RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return _org_filtered_qs(DriftAlert.objects.all(), self.request.user)
+        return _alert_filtered_qs(DriftAlert.objects.all(), self.request.user)
 
 
 # ---------------------------------------------------------------------------
@@ -247,10 +298,19 @@ class DriftSummaryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        qs = _org_filtered_qs(DriftDetection.objects.all(), request.user)
+        qs = _inventory_filtered_qs(DriftDetection.objects.all(), request.user)
 
-        # Default: last 7 days
-        days = int(request.query_params.get('days', 7))
+        # Default: last 7 days. int() on the raw parameter was a 500 for
+        # anything that was not a number.
+        try:
+            days = int(request.query_params.get('days', 7))
+        except (TypeError, ValueError):
+            days = None
+        if days is None or not 1 <= days <= MAX_SUMMARY_DAYS:
+            return Response(
+                {'days': 'Must be a whole number of days between 1 and %d.' % MAX_SUMMARY_DAYS},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         since = now() - timedelta(days=days)
         qs = qs.filter(detected_at__gte=since)
 
@@ -284,16 +344,15 @@ class DriftCompareView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
-        snapshot_a_id = request.data.get('snapshot_a')
-        snapshot_b_id = request.data.get('snapshot_b')
-
-        if not snapshot_a_id or not snapshot_b_id:
+        if not request.data.get('snapshot_a') or not request.data.get('snapshot_b'):
             return Response(
                 {'error': 'Both snapshot_a and snapshot_b are required.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        snapshot_a_id = _pk(request.data, 'snapshot_a')
+        snapshot_b_id = _pk(request.data, 'snapshot_b')
 
-        qs = _org_filtered_qs(HostFactSnapshot.objects.all(), request.user)
+        qs = _inventory_filtered_qs(HostFactSnapshot.objects.all(), request.user)
 
         try:
             snap_a = qs.get(pk=snapshot_a_id)
@@ -321,24 +380,26 @@ class DriftExportView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        qs = _org_filtered_qs(
+        qs = _inventory_filtered_qs(
             DriftDetection.objects.select_related('host').all(),
             request.user,
         )
 
         params = request.query_params
         if params.get('host'):
-            qs = qs.filter(host_id=params['host'])
+            qs = qs.filter(host_id=id_param(params, 'host'))
         if params.get('inventory'):
-            qs = qs.filter(inventory_id=params['inventory'])
+            qs = qs.filter(inventory_id=id_param(params, 'inventory'))
         if params.get('category'):
             qs = qs.filter(category=params['category'])
         if params.get('severity'):
             qs = qs.filter(severity=params['severity'])
-        if params.get('date_from'):
-            qs = qs.filter(detected_at__gte=params['date_from'])
-        if params.get('date_to'):
-            qs = qs.filter(detected_at__lte=params['date_to'])
+        date_from = date_param(params, 'date_from')
+        if date_from:
+            qs = qs.filter(detected_at__gte=date_from)
+        date_to = date_param(params, 'date_to')
+        if date_to:
+            qs = qs.filter(detected_at__lte=date_to)
 
         qs = qs.order_by('-detected_at')[:5000]
 
@@ -352,15 +413,17 @@ class DriftExportView(APIView):
         for d in qs:
             host_name = d.host.name if d.host else ''
             diff_type = d.detail.get('diff_type', '') if isinstance(d.detail, dict) else ''
+            # Host name, fact path, summary and diff type all come from the
+            # managed host; a compliance report is opened in a spreadsheet.
             writer.writerow([
                 d.pk,
-                host_name,
+                _csv_cell(host_name),
                 d.detected_at.isoformat(),
                 d.category,
                 d.severity,
-                d.fact_path,
-                d.summary,
-                diff_type,
+                _csv_cell(d.fact_path),
+                _csv_cell(d.summary),
+                _csv_cell(diff_type),
                 'Yes' if d.acknowledged else 'No',
             ])
 
@@ -381,4 +444,4 @@ class HostDriftHistory(ListAPIView):
     def get_queryset(self):
         host_pk = self.kwargs['pk']
         qs = DriftDetection.objects.filter(host_id=host_pk).select_related('host')
-        return _org_filtered_qs(qs, self.request.user)
+        return _inventory_filtered_qs(qs, self.request.user)
