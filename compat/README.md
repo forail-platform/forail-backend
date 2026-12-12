@@ -14,6 +14,13 @@ Against a single-node Compose install of `2026.07.2-rc1`, with
 `awxkit==24.6.1` and `awx.awx:24.6.1` installed from PyPI and Galaxy —
 no Forail-specific patches, plugins, or wrappers on the client side.
 
+**Re-measured on 2026.11.0** (the current release, which the nightly now
+tests): the same suites, unchanged, against a Compose stack from
+`forail-devops` `develop` — the `awx` CLI suite with `RUN_JOBS=1`, 0 failed
+(export carried 27 objects, the job ran `successful`), and the `awx.awx`
+collection, `failed=0`. The tables below are the original 2026.07.2-rc1 run;
+nothing in them changed.
+
 ### `awx` CLI (awxkit 24.6.1) — 38 checks, 0 failed
 
 | Area | Checks | Result |

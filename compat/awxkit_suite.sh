@@ -105,19 +105,45 @@ if [ "$RUN_JOBS" != "1" ]; then
     exit $?
 fi
 
+api() { curl -sk -u "$FORAIL_USER:$FORAIL_PASS" "$FORAIL_HOST/api/v2/$1"; }
+
+# The playbook list, once a sync has produced one; empty after ~2 minutes.
+# `--wait` returns before the record is refreshed, so ask the API whether
+# the sync actually produced playbooks rather than trusting the status.
+wait_for_playbooks() {
+    for _ in $(seq 1 24); do
+        PLAYBOOKS=$(api "projects/$1/playbooks/")
+        if printf '%s' "$PLAYBOOKS" | jq -e 'length > 0' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 5
+    done
+    return 1
+}
+
 PRJ=$($AWX projects create --name compat-prj --organization "$ORG" --scm_type git \
         --scm_url "$PUBLIC_PLAYBOOK_REPO" --wait 2>&1 | jq -r '.id // empty')
-if [ -n "$PRJ" ]; then
-    # `--wait` returns before the record is refreshed, so ask the API whether
-    # the sync actually produced playbooks rather than trusting the status.
-    PLAYBOOKS=$(curl -sk -u "$FORAIL_USER:$FORAIL_PASS" "$FORAIL_HOST/api/v2/projects/$PRJ/playbooks/")
-    if printf '%s' "$PLAYBOOKS" | jq -e 'length > 0' >/dev/null 2>&1; then
-        pass "project sync (git)" "$(printf '%s' "$PLAYBOOKS" | jq -r 'join(",")')"
-    else
-        fail "project sync (git)" "no playbooks after sync -- see /api/v2/projects/$PRJ/project_updates/"
-    fi
-else
+if [ -z "$PRJ" ]; then
     fail "project sync (git)" "project not created"
+elif wait_for_playbooks "$PRJ"; then
+    pass "project sync (git)" "$(printf '%s' "$PLAYBOOKS" | jq -r 'join(",")')"
+else
+    # The sync clones from github.com. On 2026-12-08 the nightly failed here
+    # once, with nothing wrong on our side, and the log only said "no
+    # playbooks". Show what the update did, then give the network one more
+    # chance before calling it a failure.
+    LAST=$(api "projects/$PRJ/project_updates/?order_by=-id&page_size=1" | jq -r '.results[0].id // empty')
+    if [ -n "$LAST" ]; then
+        echo "--- project update $LAST: $(api "project_updates/$LAST/" | jq -r '.status + " " + (.job_explanation // "")')"
+        api "project_updates/$LAST/stdout/?format=txt" | tail -n 25
+        echo "---"
+    fi
+    $AWX projects update "$PRJ" --wait >/dev/null 2>&1 || true
+    if wait_for_playbooks "$PRJ"; then
+        pass "project sync (git)" "on the second attempt: $(printf '%s' "$PLAYBOOKS" | jq -r 'join(",")')"
+    else
+        fail "project sync (git)" "no playbooks after two syncs -- see the update output above"
+    fi
 fi
 
 JT=$($AWX job_templates create --name compat-jt --project "$PRJ" --inventory "$INV" --playbook hello_world.yml 2>&1 | jq -r '.id // empty')

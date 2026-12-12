@@ -13,7 +13,7 @@ on:
       forail_tag:
         description: Image tag to test against
         required: false
-        default: 2026.07.2-rc1
+        default: 2026.11.0
 
 concurrency:
   group: awx-compat
@@ -35,10 +35,10 @@ jobs:
       - name: Configure the stack
         working-directory: deploy
         env:
-          # 2026.07.0 cannot run a job at all -- the node comes up as
-          # `control` and the default queue as a Kubernetes container
-          # group. Anything from 2026.07.2-rc1 up is fine.
-          FORAIL_TAG: ${{ inputs.forail_tag || '2026.07.2-rc1' }}
+          # The current release: a nightly that proves an old tag compatible
+          # says nothing about what users install. (2026.07.0 cannot run a
+          # job at all; anything from 2026.07.2-rc1 up can.)
+          FORAIL_TAG: ${{ inputs.forail_tag || '2026.11.0' }}
         run: |
           set -eu
           cp .env.example .env
