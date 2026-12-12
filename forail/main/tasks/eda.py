@@ -73,6 +73,15 @@ def evaluate_event_rule(event_log_id):
         logger.info("EventRule %s conditions not matched for EventLog %s", rule.pk, event_log.pk)
         return
 
+    # The early is_throttled() check spares the condition evaluation; this
+    # is the one that decides, atomically, which of two concurrent events
+    # gets to fire.
+    if not rule.claim_firing():
+        event_log.status = 'throttled'
+        event_log.save(update_fields=['conditions_matched', 'condition_results', 'status'])
+        logger.info("EventRule %s throttled (claimed by a concurrent event)", rule.pk)
+        return
+
     event_log.status = 'matched'
     event_log.save(update_fields=['conditions_matched', 'condition_results', 'status'])
 
@@ -193,6 +202,28 @@ def _execute_action(action_config, event_log, rule):
     return result
 
 
+def _prompted_vars(template, extra_vars, rule):
+    """The rule's own extra_vars, as far as the template would accept them at launch.
+
+    A rule launches as the system, so these used to reach the job whatever
+    the template allowed: a template with variable prompting off, or a
+    survey, could be overridden by anyone who could save a rule pointing at
+    it. They now go through the same check /launch/ applies; what the
+    template would refuse is dropped and logged. The forail_eda_* variables
+    are added afterwards regardless -- the counterpart of the awx_webhook_*
+    variables AWX's own webhooks inject.
+    """
+    if not extra_vars:
+        return {}
+    accepted, rejected, _errors = template.accept_or_ignore_variables(dict(extra_vars), _exclude_errors=('required',))
+    if rejected:
+        logger.warning(
+            'EventRule %s: template %s does not prompt for %s; not passing them',
+            rule.pk, template.pk, ', '.join(sorted(rejected)),
+        )
+    return accepted
+
+
 def _launch_job_template(template_id, extra_vars, event_log, rule):
     """Launch a JobTemplate, injecting webhook event data as extra vars."""
     from forail.main.models import JobTemplate
@@ -200,7 +231,7 @@ def _launch_job_template(template_id, extra_vars, event_log, rule):
     template = JobTemplate.objects.get(pk=template_id)
 
     # Merge user extra_vars with event payload
-    merged_vars = dict(extra_vars or {})
+    merged_vars = _prompted_vars(template, extra_vars, rule)
     merged_vars['forail_eda_event_type'] = event_log.event_type
     merged_vars['forail_eda_event_guid'] = event_log.event_guid
     merged_vars['forail_eda_rule_name'] = rule.name
@@ -226,7 +257,7 @@ def _launch_workflow(template_id, extra_vars, event_log, rule):
 
     template = WorkflowJobTemplate.objects.get(pk=template_id)
 
-    merged_vars = dict(extra_vars or {})
+    merged_vars = _prompted_vars(template, extra_vars, rule)
     merged_vars['forail_eda_event_type'] = event_log.event_type
     merged_vars['forail_eda_event_guid'] = event_log.event_guid
     merged_vars['forail_eda_rule_name'] = rule.name
@@ -301,11 +332,8 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
         outbound_webhook_id: ID of the OutboundWebhook configuration
         job_data: Dict with job status information to send
     """
-    # requests, not httpx: httpx is not a dependency of Forail and is not in
-    # the image, so every send failed with ModuleNotFoundError.
-    import requests
-
     from forail.main.models.eda import OutboundWebhook
+    from forail.main.utils.outbound import DestinationRefused, check_headers, post_pinned
 
     try:
         webhook = OutboundWebhook.objects.get(pk=outbound_webhook_id)
@@ -330,15 +358,22 @@ def send_outbound_webhook(outbound_webhook_id, job_data):
         headers['X-Forail-Signature'] = f'sha256={mac.hexdigest()}'
 
     try:
-        response = requests.post(webhook.url, data=payload_bytes, headers=headers, verify=webhook.ssl_verify, timeout=30)
-        response.raise_for_status()
+        # Checked again here, not only when saved: the name may resolve
+        # somewhere else by now -- and post_pinned connects to the address
+        # it checked, so it cannot resolve somewhere else a second time.
+        check_headers(webhook.custom_headers or {})
+        status_code = post_pinned(webhook.url, payload_bytes, headers, verify=webhook.ssl_verify, timeout=30)
+        if 300 <= status_code < 400:
+            raise DestinationRefused(f'webhook answered with a redirect ({status_code}); redirects are not followed')
+        if status_code >= 400:
+            raise DestinationRefused(f'webhook answered {status_code}')
 
         webhook.last_status = 'success'
         webhook.last_sent_at = now()
         webhook.last_error = ''
         webhook.save(update_fields=['last_status', 'last_sent_at', 'last_error'])
 
-        logger.info("Outbound webhook %s sent to %s (status %d)", webhook.pk, webhook.url, response.status_code)
+        logger.info("Outbound webhook %s sent to %s (status %d)", webhook.pk, webhook.url, status_code)
 
     except Exception as e:
         webhook.last_status = 'failed'

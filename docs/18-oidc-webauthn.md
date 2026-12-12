@@ -144,20 +144,49 @@ mapping but is not currently registered.
 
 `forail/main/middleware.py::WebAuthnMfaEnforcementMiddleware`
 
-Runs after `AuthenticationMiddleware`. For every authenticated request:
+Runs after `AuthenticationMiddleware`, for session-authenticated requests.
+HTTP Basic authentication is resolved later, inside DRF, so
+`LoggedBasicAuthentication` refuses a user whose organization requires a key
+(401). Automation for such users uses an OAuth2 token, which can only be
+created from a session that completed the challenge.
 
 1. Skip the WebAuthn endpoints themselves, `/api/login/`, `/api/logout/`,
    `/sso/`, `/api/v2/me/`, `/api/v2/ping/`, `/api/v2/config/`.
-2. If `session['mfa_satisfied_for'] == user.id`, allow.
-3. Iterate the user's organizations, fold over their `webauthn_required`
-   setting via `is_webauthn_required(setting, is_admin)`.
-4. If any org requires MFA and the session hasn't satisfied it yet:
-   - `session['mfa_pending'] = True`
-   - `session['mfa_pending_user'] = user.id`
-   - Frontend reads this and navigates to `/auth/mfa`.
+2. If `session['mfa_satisfied_for'] == user.id` (set only by a successful
+   assertion), allow. "No key required" is remembered for a minute and then
+   re-checked, so turning the requirement on reaches existing sessions.
+3. Fold over the `webauthn_required` setting of every organization the user
+   belongs to -- directly or through a role such as org admin -- with
+   `is_webauthn_required(setting, is_admin)`.
+4. If any organization requires a key and the session has not satisfied it,
+   set `mfa_pending` / `mfa_pending_user` and answer **403**
+   `{"mfa_required": true, "detail": ...}`. Every further request answers the
+   same until the assertion succeeds.
+
+The UI's API client sends a 403 carrying `mfa_required` to
+`/auth/mfa?next=<page>`; `authenticate/begin` offers the pending user's keys,
+and a successful `authenticate/complete` sets `mfa_satisfied_for`, after which
+requests go through. A passwordless sign-in with a key counts as both factors.
+
+Until 2026-11 the middleware only set the flag and let the request through,
+and nothing in the UI navigated to the challenge, so a required key was never
+actually required.
 
 `Organization.webauthn_required` is a CharField with choices
 `'none' / 'admins' / 'all'` (default `none`).
+
+### Sign-in flow details
+
+- `authenticate/begin` stores the challenge's id in the session; `complete`
+  verifies against that challenge only, once. Two people signing in at the same
+  time no longer check against each other's challenge.
+- A deactivated user's key does not sign them in.
+- Passwordless sign-in asks for user verification as `required` and insists on
+  it: the key is both factors, so it has to prove who is holding it (PIN or
+  biometric). As a second factor after a password, presence is enough.
+- With `OPTIONAL_API_URLPATTERN_PREFIX` set, the prefixed sign-in paths are on
+  the safe list too.
+- Verification errors are logged; the client gets a generic message.
 
 ---
 
@@ -172,6 +201,13 @@ Runs after `AuthenticationMiddleware`. For every authenticated request:
 - URL-safe base64 round-trip helpers.
 
 Run with: `python -m unittest tests_standalone.test_webauthn -v`
+
+The API and the middleware are covered by
+`forail/main/tests/functional/api/test_webauthn_api.py`: credentials are
+private to their owner, registration and passwordless sign-in through a real
+session, challenge binding, single use, replay, deactivated users, and the
+organization requirement blocking, offering the right keys and staying
+satisfied.
 
 ---
 

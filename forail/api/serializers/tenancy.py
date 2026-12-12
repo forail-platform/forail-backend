@@ -8,7 +8,7 @@ from forail.main.models.tenancy import (
     TenantQuotaEvent,
     TenantIsolationEvent,
 )
-from forail.main.tenancy.helpers import validate_provisioning_payload
+from forail.main.tenancy.helpers import normalize_host, validate_branding, validate_provisioning_payload, validate_quota
 
 
 class TenantQuotaSerializer(serializers.Serializer):
@@ -105,6 +105,22 @@ class TenantSerializer(serializers.ModelSerializer):
             'custom_domain': obj.tenant_custom_domain or '',
         }
 
+    def validate(self, attrs):
+        # quota and branding are method fields, so DRF never validated them;
+        # update() wrote whatever arrived -- a string quota was a database
+        # error, a negative one was stored. Same rules as provisioning.
+        request = self.context.get('request')
+        data = getattr(request, 'data', {}) if request is not None else {}
+        if isinstance(data, dict):
+            errors = []
+            if 'quota' in data:
+                errors += validate_quota(data['quota'] or {})
+            if 'branding' in data:
+                errors += validate_branding(data['branding'] or {}, tenant_pk=getattr(self.instance, 'pk', None))
+            if errors:
+                raise serializers.ValidationError({'errors': errors})
+        return super().validate(attrs)
+
     def update(self, instance, validated_data):
         # Support PATCH updates for nested quota/branding via request.data
         request = self.context.get('request')
@@ -141,7 +157,7 @@ class TenantSerializer(serializers.ModelSerializer):
             if 'secondary_color' in branding:
                 instance.tenant_secondary_color = branding['secondary_color'] or ''
             if 'custom_domain' in branding:
-                instance.tenant_custom_domain = branding['custom_domain'] or ''
+                instance.tenant_custom_domain = normalize_host(branding['custom_domain'])
 
         instance.save()
         return instance

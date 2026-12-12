@@ -86,7 +86,16 @@ def test_a_webhook_failure_never_breaks_notifications(organization, mocker, djan
     _notify(job, 'succeeded', django_capture_on_commit_callbacks)  # must not raise
 
 
+@pytest.fixture
+def public_dns(mocker):
+    # The sender resolves the host before every send (test_outbound_destinations.py).
+    from forail.main.utils import outbound
+
+    mocker.patch.object(outbound.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('93.184.216.34', 443))])
+
+
 @pytest.mark.django_db
+@pytest.mark.usefixtures('public_dns')
 def test_send_posts_a_signed_payload_and_records_the_result(organization, mocker):
     import hashlib
     import hmac
@@ -95,29 +104,26 @@ def test_send_posts_a_signed_payload_and_records_the_result(organization, mocker
         name='signed', organization=organization, url='https://hooks.example/x', webhook_key='k3y',
         custom_headers={'X-Team': 'ops'}, events=['job.failed'],
     )
-    post = mocker.patch('requests.post')
-    post.return_value.status_code = 200
+    post = mocker.patch('forail.main.utils.outbound.post_pinned', return_value=200)
     data = {'event_type': 'job.failed', 'job': {'id': 7}}
 
     eda_tasks.send_outbound_webhook(hook.pk, data)
 
-    (url,), kwargs = post.call_args
+    (url, body, headers), kwargs = post.call_args
     assert url == 'https://hooks.example/x'
-    body = kwargs['data']
     assert json.loads(body) == data
     expected = hmac.new(b'k3y', body, hashlib.sha256).hexdigest()
-    assert kwargs['headers']['X-Forail-Signature'] == 'sha256=' + expected
-    assert kwargs['headers']['X-Team'] == 'ops'
+    assert headers['X-Forail-Signature'] == 'sha256=' + expected
+    assert headers['X-Team'] == 'ops'
     hook.refresh_from_db()
     assert hook.last_status == 'success'
 
 
 @pytest.mark.django_db
+@pytest.mark.usefixtures('public_dns')
 def test_a_failed_send_is_recorded(organization, mocker):
-    import requests
-
     hook = OutboundWebhook.objects.create(name='down', organization=organization, url='https://hooks.example/x', events=['job.failed'])
-    mocker.patch('requests.post', side_effect=requests.ConnectionError('refused'))
+    mocker.patch('forail.main.utils.outbound.post_pinned', side_effect=ConnectionError('refused'))
     eda_tasks.send_outbound_webhook(hook.pk, {'event_type': 'job.failed'})
     hook.refresh_from_db()
     assert hook.last_status == 'failed'

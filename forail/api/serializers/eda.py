@@ -1,9 +1,12 @@
 """EDA (Event-Driven Automation) serializers for the Forail API."""
 
-from rest_framework import serializers
 from jinja2 import sandbox, TemplateSyntaxError
+from rest_framework import serializers
 
 from forail.main.models.eda import EventRule, EventLog, OutboundWebhook
+from forail.main.utils.outbound import DestinationRefused, check_headers, check_url
+
+MASK = '$encrypted$'
 
 
 class EventRuleSerializer(serializers.ModelSerializer):
@@ -92,8 +95,13 @@ class EventRuleSerializer(serializers.ModelSerializer):
                     f"Action {i} has invalid action_type '{action_type}'. "
                     f"Valid types: {', '.join(valid_types)}"
                 )
-            if not action.get('target_id'):
+            target = action.get('target_id')
+            if not target:
                 raise serializers.ValidationError(f"Action {i} missing 'target_id'.")
+            if isinstance(target, bool) or not str(target).isdecimal():
+                raise serializers.ValidationError(f"Action {i} has a 'target_id' that is not an id.")
+            if 'extra_vars' in action and not isinstance(action['extra_vars'], dict):
+                raise serializers.ValidationError(f"Action {i} 'extra_vars' must be an object.")
         return value
 
     def validate_webhook_path(self, value):
@@ -237,10 +245,62 @@ class OutboundWebhookSerializer(serializers.ModelSerializer):
         return obj.get_absolute_url(request=self.context.get('request'))
 
     def get_related(self, obj):
-        res = {}
+        res = {'webhook_key': f'/api/v2/outbound_webhooks/{obj.pk}/webhook_key/'}
         if obj.organization:
             res['organization'] = f'/api/v2/organizations/{obj.organization_id}/'
         return res
+
+    def validate_target_url(self, value):
+        # The name is resolved again at send time; here, refuse what is
+        # refused whatever DNS says (metadata, loopback, literal addresses).
+        try:
+            check_url(value, resolve=False)
+        except DestinationRefused as e:
+            raise serializers.ValidationError(str(e))
+        return value
+
+    def validate_custom_headers(self, value):
+        value = dict(value or {}) if isinstance(value, dict) else value
+        if isinstance(value, dict) and self.instance is not None and not self._target_changes():
+            # A header sent back as it was shown keeps its stored value, the
+            # way AWX treats $encrypted$ credential inputs -- but only while
+            # the webhook keeps sending to the same place. Otherwise changing
+            # the URL and echoing the mask would deliver secrets nobody can
+            # read any more to a host of the editor's choosing.
+            stored = self.instance.custom_headers or {}
+            for name, header_value in list(value.items()):
+                if header_value == MASK and name in stored:
+                    value[name] = stored[name]
+        if isinstance(value, dict):
+            # Left over: the mask for a header that has no stored value.
+            # Saved, it would be sent to the receiver as a literal token.
+            unknown = sorted(name for name, header_value in value.items() if header_value == MASK)
+            if unknown:
+                raise serializers.ValidationError(f"No stored value to keep for {', '.join(unknown)}; give the header a value.")
+        try:
+            check_headers(value or {})
+        except DestinationRefused as e:
+            raise serializers.ValidationError(str(e))
+        return value
+
+    def _target_changes(self):
+        new_url = self.initial_data.get('target_url') if isinstance(getattr(self, 'initial_data', None), dict) else None
+        if not new_url:
+            return False
+        from urllib.parse import urlsplit
+
+        old, new = urlsplit(self.instance.url), urlsplit(str(new_url))
+        return (old.scheme, old.hostname, old.port) != (new.scheme, new.hostname, new.port)
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Custom headers are how a receiver authenticates the platform --
+        # Authorization: Bearer ..., X-Api-Key -- and the webhook is
+        # readable by every member and auditor of the organization. Names
+        # are shown so the headers can be managed; values never are.
+        if isinstance(data.get('custom_headers'), dict):
+            data['custom_headers'] = {name: MASK for name in data['custom_headers']}
+        return data
 
     def validate_events(self, value):
         if not isinstance(value, list):

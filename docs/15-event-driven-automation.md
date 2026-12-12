@@ -108,8 +108,8 @@ Push job status changes to external systems.
 
 | Method | URL                        | Description |
 | ------ | -------------------------- | ----------- |
-| GET    | `/api/v2/event_logs/`      | List logs   |
-| GET    | `/api/v2/event_logs/{id}/` | Log detail  |
+| GET    | `/api/v2/event_logs/`      | List logs (organization members; no payload or headers) |
+| GET    | `/api/v2/event_logs/{id}/` | Log detail with payload and headers (organization admins and auditors) |
 
 ### Outbound Webhooks
 
@@ -121,6 +121,38 @@ Push job status changes to external systems.
 | PATCH  | `/api/v2/outbound_webhooks/{id}/`      | Update            |
 | DELETE | `/api/v2/outbound_webhooks/{id}/`      | Delete            |
 | POST   | `/api/v2/outbound_webhooks/{id}/test/` | Send test payload |
+| GET    | `/api/v2/outbound_webhooks/{id}/webhook_key/` | Signing key (organization admins) |
+| POST   | `/api/v2/outbound_webhooks/{id}/webhook_key/` | Rotate the signing key (organization admins) |
+
+`custom_headers` values are never returned: the API shows each header's name
+with the value `$encrypted$`. Sending `$encrypted$` back for a header that is
+already stored keeps its value -- as long as the scheme, host and port of
+`target_url` stay the same. A new destination needs the values typed again,
+and the mask is refused for a header that has nothing stored.
+
+#### Where an outbound webhook may send
+
+The backend makes the request from inside the deployment, so the target is
+checked when the webhook is saved and its name is resolved again before every
+send:
+
+- link-local (including `169.254.169.254`, the cloud metadata service),
+  loopback, unspecified, multicast and reserved addresses, `localhost` names,
+  and schemes other than `http`/`https` are always refused;
+- private networks are allowed (an on-premises receiver is the normal case)
+  unless `OUTBOUND_WEBHOOK_BLOCK_PRIVATE_NETWORKS = True`;
+- the request goes to the address that was checked (the name is kept for the
+  `Host` header, TLS SNI and certificate verification), so a name cannot
+  resolve somewhere else between the check and the connection; environment
+  proxies are not used;
+- `100.64.0.0/10` counts as internal under the setting above;
+- redirects are not followed, and the response body is not read;
+- `custom_headers` cannot set `Host`, `Content-*`, `Transfer-Encoding`,
+  `Connection` or `X-Forail-Signature`, or contain a line break.
+
+Every delivery carries `X-Forail-Signature: sha256=<HMAC-SHA256 of the body>`,
+keyed with the webhook's signing key. Give the key to the receiver so it can
+reject anything that did not come from Forail.
 
 ### Public Receiver
 
@@ -170,6 +202,12 @@ All conditions must match (AND logic). Empty conditions = always match.
 | `launch_workflow`     | WorkflowJobTemplate ID  | Launch workflow                         |
 | `send_notification`   | NotificationTemplate ID | Send notification with event summary    |
 
+An action may carry its own `extra_vars`. They get the treatment `/launch/`
+gives a user: accepted if the template prompts for variables or its survey
+asks for them, dropped (and logged) otherwise. A rule cannot override what
+the template does not let a launcher change. The author of a rule must be
+able to start every template it launches.
+
 **Injected extra variables** (available in playbooks):
 
 | Variable               | Content                  |
@@ -185,7 +223,7 @@ All conditions must match (AND logic). Empty conditions = always match.
 
 | Source Type       | Method                   | Header                                     |
 | ----------------- | ------------------------ | ------------------------------------------ |
-| `webhook_github`  | HMAC-SHA256 or HMAC-SHA1 | `X-Hub-Signature-256` or `X-Hub-Signature` |
+| `webhook_github`  | HMAC-SHA256 (SHA-1 only for legacy hooks that send no SHA-256 header) | `X-Hub-Signature-256` or `X-Hub-Signature` |
 | `webhook_gitlab`  | Token comparison         | `X-Gitlab-Token`                           |
 | `webhook_generic` | HMAC-SHA256              | `X-Forail-Signature`                        |
 | `alertmanager`    | HMAC-SHA256              | `X-Forail-Signature`                        |
@@ -205,9 +243,17 @@ echo -n '{"event":"test"}' | openssl dgst -sha256 -hmac 'YOUR_WEBHOOK_KEY'
 
 - **HMAC verification** on all incoming webhooks
 - **Jinja2 sandboxing** via `ImmutableSandboxedEnvironment` (no file access, no dangerous calls)
-- **Rate limiting** via `throttle_seconds` per rule
-- **Payload size limit**: 1MB max
-- **Deduplication**: Duplicate `event_guid` values are rejected
+- **Rate limiting** via `throttle_seconds` per rule. The window is taken with
+  one conditional database update, so two events evaluated at the same moment
+  cannot both fire.
+- **Payload size limit**: 1MB max, checked before anything else is read or stored
+- **Deduplication**: an `event_guid` already matched or fired is not processed
+  again, nor one received in the last ten minutes and still queued -- so a
+  lost dispatch does not swallow redeliveries for good
+- **Failed signatures** are logged with the headers but never the body; the
+  GitLab token (which is the rule's key) is never stored at all
+- **Source IP** comes from `REMOTE_HOST_HEADERS`, the setting AWX uses for
+  this, never from a header the caller writes unless you configure it to be
 - **RBAC**: Rules scoped to organizations, org admins manage rules
 - **Audit trail**: Every rule firing creates an AuditEvent
 
