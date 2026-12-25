@@ -215,14 +215,15 @@ def get_event_partition_epoch():
 
 def get_awx_version():
     """
-    Return AWX version as reported by setuptools.
+    Return the installed version as reported by the package metadata,
+    falling back to forail.__version__.
     """
     from forail import __version__
 
     try:
-        import pkg_resources
+        from importlib.metadata import version
 
-        return pkg_resources.require('forail')[0].version
+        return version('forail')
     except Exception:
         return __version__
 
