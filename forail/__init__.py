@@ -34,9 +34,9 @@ def version_file():
 
 
 try:
-    import pkg_resources
+    from importlib.metadata import version as _dist_version
 
-    __version__ = pkg_resources.get_distribution('forail').version
+    __version__ = _dist_version('forail')
 except Exception:
     __version__ = get_version()
 
