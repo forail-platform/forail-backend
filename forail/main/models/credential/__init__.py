@@ -1,10 +1,10 @@
 # Copyright (c) 2015 Ansible, Inc.
 # All Rights Reserved.
 import functools
+from importlib.metadata import entry_points
 import inspect
 import logging
 import os
-from pkg_resources import iter_entry_points
 import re
 import stat
 import tempfile
@@ -52,7 +52,7 @@ from . import injectors as builtin_injectors
 __all__ = ['Credential', 'CredentialType', 'CredentialInputSource', 'build_safe_env']
 
 logger = logging.getLogger('forail.main.models.credential')
-credential_plugins = dict((ep.name, ep.load()) for ep in iter_entry_points('forail.credential_plugins'))
+credential_plugins = dict((ep.name, ep.load()) for ep in entry_points(group='forail.credential_plugins'))
 
 HIDDEN_PASSWORD = '**********'
 
