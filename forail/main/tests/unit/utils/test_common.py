@@ -337,3 +337,18 @@ class TestHostnameRegexValidator:
     def test_bad_call_with_inverse(self, regex_expr, re_flags, inverse_match=True):
         h = HostnameRegexValidator(regex=regex_expr, flags=re_flags, inverse_match=inverse_match)
         assert (h("@#$%)$#(TUFAS_DG"), None)
+
+
+def test_get_awx_version_uses_package_metadata():
+    with mock.patch('importlib.metadata.version', return_value='9.9.9') as version:
+        assert common.get_awx_version() == '9.9.9'
+    version.assert_called_once_with('forail')
+
+
+def test_get_awx_version_falls_back_to_dunder_version():
+    from importlib.metadata import PackageNotFoundError
+
+    from forail import __version__
+
+    with mock.patch('importlib.metadata.version', side_effect=PackageNotFoundError('forail')):
+        assert common.get_awx_version() == __version__
